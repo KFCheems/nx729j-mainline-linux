@@ -1,0 +1,15 @@
+[Unit]
+Description=RedMagic 8 Pro 24/7 Bypass Charging & Turbo Fan Daemon
+After=systemd-modules-load.service local-fs.target
+
+[Service]
+Type=simple
+ExecStartPre=-/sbin/modprobe qcom_q6v5_pas
+ExecStartPre=-/sbin/modprobe ath12k
+ExecStartPre=/bin/sleep 2
+ExecStart=/usr/bin/python3 /usr/local/sbin/nx729j-serverd
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

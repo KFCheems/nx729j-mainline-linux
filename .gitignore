@@ -1,0 +1,32 @@
+# Local build trees & large outputs (never commit)
+linux/
+out/
+mod_install/
+initramfs_root/
+initramfs_server_v6/
+alpine/
+
+# Proprietary vendor/Qualcomm firmware, stock DTBs & kernel modules (never commit)
+firmware/
+stock_dtb/
+stock_modules/
+*.mbn
+*.jsn
+*.ko
+*.img
+*.dtb
+*.dtbo
+*.cpio*
+*.tar*
+*.apk
+*.bin
+*.elf
+*.o
+*.a
+
+# Editor & OS junk
+.DS_Store
+__pycache__/
+*.pyc
+*.swp
+*.log

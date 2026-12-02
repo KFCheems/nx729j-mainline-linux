@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""
+nx729j-serverd: 24/7 Server Hardware Controller for Nubia RedMagic 8 Pro (NX729J)
+- Smart Hardware Bypass Charging (45% - 55% safe 24/7 SoC band via qcom-battmgr)
+- Smart Turbo Cooling Fan curve (25 kHz PWM + GPIO174 tachometer + hysteresis)
+- Writes live JSON status to /run/nx729j-serverd.json for AI agents & nx-status
+"""
+import glob
+import json
+import logging
+import os
+import signal
+import sys
+import time
+
+BAT = "/sys/class/power_supply/qcom-battmgr-bat"
+USB = "/sys/class/power_supply/qcom-battmgr-usb"
+CONFIG_FILE = "/etc/nx729j-serverd.conf"
+STATE_FILE = "/run/nx729j-serverd.json"
+
+DEFAULT_CFG = {
+    "bypass_enabled": True,
+    "soc_min": 45,          # Start charging when SoC < 45%
+    "soc_target": 50,       # Stop charging / discharging at 50%
+    "soc_max": 55,          # Force discharge (on PD/DCP/USB-A) when SoC > 55%
+    "fan_mode": "auto",     # "auto" or "manual"
+    "fan_manual_pwm": 0,
+    # (temp_C, pwm 0..255) piecewise-linear curve with hysteresis
+    "fan_temp_off": 45.0,
+    "fan_temp_min": 50.0,   # Kick in quietly at 50C
+    "fan_pwm_min": 64,      # ~25% duty (quiet airflow)
+    "fan_temp_max": 75.0,   # Full turbo 24,400 RPM at 75C
+    "fan_pwm_max": 255,
+    "batt_temp_fan_on": 38.0,
+    "poll_interval": 5.0,
+}
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [nx729j-serverd] %(levelname)s: %(message)s",
+)
+log = logging.getLogger("nx729j-serverd")
+RUNNING = True
+
+
+def handle_sig(signum, _frame):
+    global RUNNING
+    RUNNING = False
+
+
+def read_str(path, default=""):
+    try:
+        with open(path, "r") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def read_int(path, default=None):
+    s = read_str(path, "")
+    try:
+        return int(s)
+    except ValueError:
+        return default
+
+
+def write_str(path, val):
+    try:
+        with open(path, "w") as f:
+            f.write(str(val) + "\n")
+        return True
+    except OSError as e:
+        log.warning("Failed writing %s -> %s: %s", val, path, e)
+        return False
+
+
+def find_fan_hwmon():
+    for h in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        if read_str(os.path.join(h, "name")) == "pwmfan":
+            return h
+    return None
+
+
+def read_cpu_max_temp_c():
+    max_t = 0.0
+    for tz in glob.glob("/sys/class/thermal/thermal_zone*"):
+        t_type = read_str(os.path.join(tz, "type")).lower()
+        if any(k in t_type for k in ("cpu", "soc", "gpuss", "nspss", "skin")):
+            v = read_int(os.path.join(tz, "temp"))
+            if v is not None and 0 < v < 130000:
+                c = v / 1000.0
+                if c > max_t:
+                    max_t = c
+    if max_t == 0.0:
+        for tz in glob.glob("/sys/class/thermal/thermal_zone*"):
+            v = read_int(os.path.join(tz, "temp"))
+            if v is not None and 10000 < v < 120000:
+                c = v / 1000.0
+                if c > max_t:
+                    max_t = c
+    return round(max_t, 1)
+
+
+def load_config():
+    cfg = dict(DEFAULT_CFG)
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE) as f:
+                user_cfg = json.load(f)
+            if isinstance(user_cfg, dict):
+                cfg.update(user_cfg)
+        except Exception as e:
+            log.warning("Config parse error (%s), using defaults", e)
+    return cfg
+
+
+def get_current_behaviour():
+    raw = read_str(os.path.join(BAT, "charge_behaviour"))
+    for tok in raw.split():
+        if tok.startswith("[") and tok.endswith("]"):
+            return tok[1:-1]
+    return "unknown"
+
+
+def main():
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    fan_hw = find_fan_hwmon()
+    log.info("Starting nx729j-serverd (fan_hw=%s, bat=%s)", fan_hw, os.path.isdir(BAT))
+
+    desired_mode = None
+    last_pwm = -1
+    fan_active = False
+
+    while RUNNING:
+        cfg = load_config()
+        if fan_hw is None:
+            fan_hw = find_fan_hwmon()
+
+        # 1. Read telemetry
+        cap = read_int(os.path.join(BAT, "capacity"))
+        vbat = read_int(os.path.join(BAT, "voltage_now"))
+        ibat = read_int(os.path.join(BAT, "current_now"))
+        btemp_raw = read_int(os.path.join(BAT, "temp"))
+        btemp_c = round(btemp_raw / 10.0, 1) if btemp_raw is not None else 0.0
+        usb_online = read_int(os.path.join(USB, "online"), 0)
+        vusb = read_int(os.path.join(USB, "voltage_now"))
+        iusb = read_int(os.path.join(USB, "current_now"))
+        cpu_temp_c = read_cpu_max_temp_c()
+
+        # 2. Smart Hardware Bypass Charging state machine
+        cur_beh = get_current_behaviour()
+        if cfg.get("bypass_enabled", True) and os.path.isdir(BAT) and cap is not None:
+            soc_min = int(cfg["soc_min"])
+            soc_target = int(cfg["soc_target"])
+            soc_max = int(cfg["soc_max"])
+
+            if desired_mode is None:
+                if cap < soc_min:
+                    desired_mode = "auto"
+                elif cap > soc_max:
+                    desired_mode = "force-discharge"
+                else:
+                    desired_mode = "inhibit-charge"
+            else:
+                if desired_mode == "auto" and cap >= soc_target:
+                    desired_mode = "inhibit-charge"
+                elif desired_mode == "force-discharge" and cap <= soc_target:
+                    desired_mode = "inhibit-charge"
+                elif desired_mode == "inhibit-charge":
+                    if cap < soc_min:
+                        desired_mode = "auto"
+                    elif cap > soc_max:
+                        desired_mode = "force-discharge"
+
+            if cur_beh != desired_mode:
+                if write_str(os.path.join(BAT, "charge_behaviour"), desired_mode):
+                    log.info("Charge behaviour: %s -> %s (SoC=%d%%, Vbat=%s, Ibat=%s, USB=%s)",
+                             cur_beh, desired_mode, cap, vbat, ibat, usb_online)
+                    cur_beh = desired_mode
+
+        # 3. Smart Turbo Cooling Fan curve with hysteresis
+        rpm = 0
+        if fan_hw:
+            if cfg.get("fan_mode") == "manual":
+                target_pwm = max(0, min(255, int(cfg.get("fan_manual_pwm", 0))))
+                fan_active = target_pwm > 0
+            else:
+                t_off = float(cfg["fan_temp_off"])
+                t_min = float(cfg["fan_temp_min"])
+                t_max = float(cfg["fan_temp_max"])
+                p_min = int(cfg["fan_pwm_min"])
+                p_max = int(cfg["fan_pwm_max"])
+                batt_hot = btemp_c >= float(cfg["batt_temp_fan_on"])
+
+                if not fan_active and (cpu_temp_c >= t_min or batt_hot):
+                    fan_active = True
+                elif fan_active and cpu_temp_c <= t_off and btemp_c < (float(cfg["batt_temp_fan_on"]) - 3.0):
+                    fan_active = False
+
+                if not fan_active:
+                    target_pwm = 0
+                else:
+                    ratio = max(0.0, min(1.0, (cpu_temp_c - t_min) / max(1.0, (t_max - t_min))))
+                    target_pwm = int(round(p_min + ratio * (p_max - p_min)))
+                    if batt_hot and target_pwm < 120:
+                        target_pwm = 120
+
+            if target_pwm != last_pwm:
+                if write_str(os.path.join(fan_hw, "pwm1"), target_pwm):
+                    log.info("Fan PWM: %d -> %d (CPU=%.1fC, Batt=%.1fC)", last_pwm, target_pwm, cpu_temp_c, btemp_c)
+                    last_pwm = target_pwm
+            rpm = read_int(os.path.join(fan_hw, "fan1_input"), 0)
+
+        # 4. Publish JSON telemetry for AI agents / dashboards / nx-status
+        state = {
+            "timestamp": int(time.time()),
+            "cpu_max_temp_c": cpu_temp_c,
+            "battery": {
+                "capacity_pct": cap,
+                "status": read_str(os.path.join(BAT, "status")),
+                "charge_behaviour": cur_beh,
+                "voltage_mv": round(vbat / 1000.0, 1) if vbat is not None else None,
+                "current_ma": round(ibat / 1000.0, 1) if ibat is not None else None,
+                "temp_c": btemp_c,
+            },
+            "usb": {
+                "online": bool(usb_online),
+                "voltage_mv": round(vusb / 1000.0, 1) if vusb is not None else None,
+                "current_ma": round(iusb / 1000.0, 1) if iusb is not None else None,
+            },
+            "fan": {
+                "mode": cfg.get("fan_mode", "auto"),
+                "pwm": last_pwm if last_pwm >= 0 else 0,
+                "rpm": rpm,
+            },
+        }
+        try:
+            tmp = STATE_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(state, f, indent=2)
+            os.replace(tmp, STATE_FILE)
+        except OSError:
+            pass
+
+        time.sleep(float(cfg.get("poll_interval", 5.0)))
+
+    log.info("Shutting down nx729j-serverd")
+
+
+if __name__ == "__main__":
+    main()

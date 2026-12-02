@@ -1,0 +1,60 @@
+#!/bin/bash
+# nx-fan: Control RedMagic 8 Pro built-in turbo cooling fan (auto curve or manual PWM)
+CFG="/etc/nx729j-serverd.conf"
+HW=""
+for h in /sys/class/hwmon/hwmon*; do
+    [ "$(cat "$h/name" 2>/dev/null)" = "pwmfan" ] && HW="$h" && break
+done
+
+update_cfg() {
+    python3 - "$CFG" "$1" "$2" <<'PY'
+import json, os, sys
+p, mode, pwm = sys.argv[1], sys.argv[2], int(sys.argv[3])
+d = {}
+if os.path.exists(p):
+    try: d = json.load(open(p))
+    except: pass
+d["fan_mode"] = mode
+d["fan_manual_pwm"] = pwm
+open(p, "w").write(json.dumps(d, indent=2) + "\n")
+PY
+}
+
+case "${1:-status}" in
+    status)
+        if [ -n "$HW" ]; then
+            echo "hwmon: $HW"
+            echo "pwm1:  $(cat "$HW/pwm1" 2>/dev/null)/255"
+            echo "rpm:   $(cat "$HW/fan1_input" 2>/dev/null) RPM"
+        else
+            echo "pwmfan not found"
+        fi
+        ;;
+    auto)
+        update_cfg auto 0
+        echo "Fan set to auto thermal curve (nx729j-serverd)"
+        ;;
+    off|0)
+        update_cfg manual 0
+        [ -n "$HW" ] && echo 0 > "$HW/pwm1"
+        echo "Fan set to manual OFF (0/255)"
+        ;;
+    max|full|255)
+        update_cfg manual 255
+        [ -n "$HW" ] && echo 255 > "$HW/pwm1"
+        sleep 1
+        echo "Fan set to manual MAX (255/255) -> $(cat "$HW/fan1_input" 2>/dev/null) RPM"
+        ;;
+    [0-9]*)
+        val="$1"
+        [ "$val" -gt 255 ] && val=255
+        update_cfg manual "$val"
+        [ -n "$HW" ] && echo "$val" > "$HW/pwm1"
+        sleep 1
+        echo "Fan set to manual PWM=$val/255 -> $(cat "$HW/fan1_input" 2>/dev/null) RPM"
+        ;;
+    *)
+        echo "Usage: nx-fan [status | auto | off | max | 0..255]"
+        exit 1
+        ;;
+esac

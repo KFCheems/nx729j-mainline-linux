@@ -1,0 +1,55 @@
+#!/bin/bash
+# nx-bypass: Control RedMagic 8 Pro hardware bypass charging (充电分离)
+BAT="/sys/class/power_supply/qcom-battmgr-bat"
+USB="/sys/class/power_supply/qcom-battmgr-usb"
+CFG="/etc/nx729j-serverd.conf"
+
+set_daemon_bypass() {
+    python3 - "$CFG" "$1" <<'PY'
+import json, os, sys
+p, en = sys.argv[1], sys.argv[2] == "1"
+d = {}
+if os.path.exists(p):
+    try: d = json.load(open(p))
+    except: pass
+d["bypass_enabled"] = en
+open(p, "w").write(json.dumps(d, indent=2) + "\n")
+PY
+}
+
+[ -d "$BAT" ] || { echo "qcom-battmgr-bat not ready!"; exit 1; }
+
+case "${1:-status}" in
+    status)
+        echo "behaviour: $(cat "$BAT/charge_behaviour")"
+        echo "status:    $(cat "$BAT/status")"
+        echo "capacity:  $(cat "$BAT/capacity")%"
+        echo "batt_uV:   $(cat "$BAT/voltage_now")"
+        echo "batt_uA:   $(cat "$BAT/current_now")"
+        echo "usb_uV:    $(cat "$USB/voltage_now")"
+        echo "usb_uA:    $(cat "$USB/current_now")"
+        ;;
+    auto)
+        set_daemon_bypass 1
+        echo "Smart 45%-55% bypass daemon enabled (nx729j-serverd)"
+        ;;
+    on|bypass|inhibit)
+        set_daemon_bypass 0
+        echo inhibit-charge > "$BAT/charge_behaviour"
+        echo "Manual hardware bypass ON (inhibit-charge, FCC=0mA)"
+        ;;
+    discharge)
+        set_daemon_bypass 0
+        echo force-discharge > "$BAT/charge_behaviour"
+        echo "Manual force-discharge ON (ICL=49mA, FCC=0mA)"
+        ;;
+    off|charge)
+        set_daemon_bypass 0
+        echo auto > "$BAT/charge_behaviour"
+        echo "Manual normal charging ON (auto)"
+        ;;
+    *)
+        echo "Usage: nx-bypass [status | auto | on | discharge | off]"
+        exit 1
+        ;;
+esac

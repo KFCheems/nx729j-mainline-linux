@@ -1,0 +1,11 @@
+[Unit]
+Description=Configure 4GB zstd ZRAM swap for 8GB RAM AI Agent workloads
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash -c 'set -e; [ -b /dev/zram0 ] || modprobe zram num_devices=1; swapoff /dev/zram0 2>/dev/null || true; echo 1 > /sys/block/zram0/reset; echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || true; echo 4294967296 > /sys/block/zram0/disksize; mkswap -L zram0 /dev/zram0; swapon -p 100 /dev/zram0; sysctl -w vm.swappiness=120 vm.page-cluster=0 >/dev/null'
+
+[Install]
+WantedBy=multi-user.target

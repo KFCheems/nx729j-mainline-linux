@@ -1,0 +1,29 @@
+#!/bin/bash
+# nx-wifi: Easy Wi-Fi connect helper using NetworkManager (nmcli)
+case "${1:-status}" in
+    status)
+        nmcli device status
+        echo ""
+        ip -4 -br addr show wlan0 2>/dev/null || true
+        ;;
+    scan)
+        nmcli device wifi rescan 2>/dev/null || true
+        sleep 2
+        nmcli device wifi list
+        ;;
+    connect)
+        if [ -z "${2:-}" ]; then
+            echo "Usage: nx-wifi connect <SSID> [PASSWORD]"
+            exit 1
+        fi
+        if [ -n "${3:-}" ]; then
+            nmcli device wifi connect "$2" password "$3"
+        else
+            nmcli device wifi connect "$2"
+        fi
+        ;;
+    *)
+        echo "Usage: nx-wifi [status | scan | connect <SSID> [PASSWORD]]"
+        exit 1
+        ;;
+esac

@@ -1,0 +1,12 @@
+[Unit]
+Description=RedMagic 8 Pro USB Gadget (ECM Ethernet 172.16.42.1 + ACM Serial)
+After=local-fs.target
+Before=network-pre.target ssh.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nx-usb-gadget.sh
+
+[Install]
+WantedBy=multi-user.target

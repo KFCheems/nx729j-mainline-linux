@@ -1,0 +1,22 @@
+#!/bin/bash
+# nx-oled: Blank AMOLED framebuffer to pure black (0% burn-in, 0mW pixel power)
+case "${1:-off}" in
+    off|blank)
+        echo 0 > /sys/class/graphics/fbcon/cursor_blink 2>/dev/null || true
+        printf '\033[?25l\033[2J\033[H' > /dev/tty1 2>/dev/null || true
+        if [ -c /dev/fb0 ]; then
+            dd if=/dev/zero of=/dev/fb0 bs=1M count=16 2>/dev/null || true
+        fi
+        echo "OLED framebuffer cleared to pure black (burn-in protection active)"
+        ;;
+    on|console)
+        echo 1 > /sys/class/graphics/fbcon/cursor_blink 2>/dev/null || true
+        printf '\033[?25h' > /dev/tty1 2>/dev/null || true
+        /usr/local/bin/nx-status > /dev/tty1 2>/dev/null || true
+        echo "OLED console refreshed"
+        ;;
+    *)
+        echo "Usage: nx-oled [off | on]"
+        exit 1
+        ;;
+esac

@@ -1,0 +1,10 @@
+[Unit]
+Description=Blank AMOLED framebuffer after boot to prevent burn-in
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -c 'sleep 8; /usr/local/bin/nx-oled off'
+
+[Install]
+WantedBy=multi-user.target

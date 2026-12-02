@@ -1,0 +1,13 @@
+[Unit]
+Description=noVNC Web Desktop Proxy (http://<ip>:6080/vnc.html -> localhost:5901)
+After=nx-vnc-desktop.service
+
+[Service]
+Type=simple
+User=ai
+ExecStart=/usr/bin/websockify --web=/usr/share/novnc 6080 localhost:5901
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

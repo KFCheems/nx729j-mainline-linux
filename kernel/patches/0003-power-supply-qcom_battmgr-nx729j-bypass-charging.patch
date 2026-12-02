@@ -1,0 +1,387 @@
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -74,6 +74,7 @@
+ #define BATT_CHG_CTRL_EN		24
+ #define BATT_CHG_CTRL_START_THR		25
+ #define BATT_CHG_CTRL_END_THR		26
++#define BATT_CHARGE_MODE		30
+ 
+ #define BATTMGR_USB_PROPERTY_GET	0x32
+ #define BATTMGR_USB_PROPERTY_SET	0x33
+@@ -87,6 +88,14 @@
+ #define USB_ADAP_TYPE			7
+ #define USB_MOISTURE_DET_EN		8
+ #define USB_MOISTURE_DET_STS		9
++#define USB_SUSPEND			14
++
++#define BATTMGR_ADSP_DEBUG_SET		0x100
++#define BATTMGR_DEBUG_MSG		0x101
++
++static bool adsp_log;
++module_param(adsp_log, bool, 0644);
++MODULE_PARM_DESC(adsp_log, "Log ADSP battmgr debug messages (0x101) and property set replies");
+ 
+ #define BATTMGR_WLS_PROPERTY_GET	0x34
+ #define BATTMGR_WLS_PROPERTY_SET	0x35
+@@ -261,6 +270,7 @@
+ 	bool charge_ctrl_enable;
+ 	unsigned int charge_ctrl_start;
+ 	unsigned int charge_ctrl_end;
++	unsigned int charge_behaviour;
+ 	char model_number[BATTMGR_STRING_LEN];
+ 	char serial_number[BATTMGR_STRING_LEN];
+ 	char oem_info[BATTMGR_STRING_LEN];
+@@ -333,6 +343,9 @@
+ 	struct qcom_battmgr_usb usb;
+ 	struct qcom_battmgr_wireless wireless;
+ 
++	u32 charge_mode;
++	u32 usb_suspend;
++
+ 	struct work_struct enable_work;
+ 
+ 	/*
+@@ -521,6 +534,11 @@
+ 	if (!battmgr->service_up)
+ 		return -EAGAIN;
+ 
++	if (psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR) {
++		val->intval = battmgr->info.charge_behaviour;
++		return 0;
++	}
++
+ 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
+ 	    battmgr->variant == QCOM_BATTMGR_X1E80100)
+ 		ret = qcom_battmgr_bat_sc8280xp_update(battmgr, psp);
+@@ -761,12 +779,55 @@
+ 	return 0;
+ }
+ 
++static int qcom_battmgr_set_charge_behaviour(struct qcom_battmgr *battmgr, int behaviour)
++{
++	int ret;
++
++	mutex_lock(&battmgr->lock);
++	switch (behaviour) {
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
++		/* Restore normal USB input current limit & battery charging */
++		ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++						    USB_INPUT_CURR_LIMIT, U32_MAX);
++		if (!ret)
++			ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
++							    BATT_CHG_CTRL_EN, U32_MAX);
++		break;
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
++		/* Hardware bypass: keep USB powering system, stop battery charging */
++		ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++						    USB_INPUT_CURR_LIMIT, U32_MAX);
++		if (!ret)
++			ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
++							    BATT_CHG_CTRL_EN, 0);
++		break;
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE:
++		/* Match stock charger_policy_service: 49 mA USB ICL + 0 mA FCC */
++		ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++						    USB_INPUT_CURR_LIMIT, 49000);
++		if (!ret)
++			ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
++							    BATT_CHG_CTRL_EN, 0);
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++	mutex_unlock(&battmgr->lock);
++
++	if (!ret)
++		battmgr->info.charge_behaviour = behaviour;
++
++	return ret;
++}
++
+ static int qcom_battmgr_bat_is_writeable(struct power_supply *psy,
+ 					 enum power_supply_property psp)
+ {
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+ 		return 1;
+ 	default:
+ 		return 0;
+@@ -789,6 +850,8 @@
+ 		return qcom_battmgr_set_charge_start_threshold(battmgr, pval->intval);
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+ 		return qcom_battmgr_set_charge_end_threshold(battmgr, pval->intval);
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		return qcom_battmgr_set_charge_behaviour(battmgr, pval->intval);
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -924,6 +987,7 @@
+ 	POWER_SUPPLY_PROP_POWER_NOW,
+ 	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
+ 	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
++	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+ };
+ 
+ static const struct power_supply_desc sm8550_bat_psy_desc = {
+@@ -934,6 +998,9 @@
+ 	.get_property = qcom_battmgr_bat_get_property,
+ 	.set_property = qcom_battmgr_bat_set_property,
+ 	.property_is_writeable = qcom_battmgr_bat_is_writeable,
++	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE),
+ };
+ 
+ static int qcom_battmgr_ac_get_property(struct power_supply *psy,
+@@ -1506,6 +1573,9 @@
+ 		case BATT_CHG_CTRL_END_THR:
+ 			battmgr->info.charge_ctrl_end = le32_to_cpu(resp->intval.value);
+ 			break;
++		case BATT_CHARGE_MODE:
++			battmgr->charge_mode = le32_to_cpu(resp->intval.value);
++			break;
+ 		default:
+ 			dev_warn(battmgr->dev, "unknown property %#x\n", property);
+ 			break;
+@@ -1547,6 +1617,9 @@
+ 		case USB_ADAP_TYPE:
+ 			battmgr->usb.usb_type = le32_to_cpu(resp->intval.value);
+ 			break;
++		case USB_SUSPEND:
++			battmgr->usb_suspend = le32_to_cpu(resp->intval.value);
++			break;
+ 		default:
+ 			dev_warn(battmgr->dev, "unknown property %#x\n", property);
+ 			break;
+@@ -1587,6 +1660,22 @@
+ 			break;
+ 		}
+ 		break;
++	case BATTMGR_BAT_PROPERTY_SET:
++	case BATTMGR_USB_PROPERTY_SET:
++		if (payload_len == sizeof(resp->intval)) {
++			battmgr->error = le32_to_cpu(resp->intval.result);
++			if (adsp_log)
++				dev_info(battmgr->dev,
++					 "set_prop op=%#x prop=%u val=%u result=%d\n",
++					 opcode,
++					 le32_to_cpu(resp->intval.property),
++					 le32_to_cpu(resp->intval.value),
++					 battmgr->error);
++		} else {
++			battmgr->error = 0;
++		}
++		break;
++	case BATTMGR_ADSP_DEBUG_SET:
+ 	case BATTMGR_REQUEST_NOTIFICATION:
+ 	case BATTMGR_CHG_CTRL_LIMIT_EN:
+ 		battmgr->error = 0;
+@@ -1606,13 +1695,23 @@
+ 	struct qcom_battmgr *battmgr = priv;
+ 	unsigned int opcode = le32_to_cpu(hdr->opcode);
+ 
+-	if (opcode == BATTMGR_NOTIFICATION)
++	if (opcode == BATTMGR_NOTIFICATION) {
+ 		qcom_battmgr_notification(battmgr, data, len);
+-	else if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
+-		 battmgr->variant == QCOM_BATTMGR_X1E80100)
++	} else if (opcode == BATTMGR_DEBUG_MSG) {
++		if (adsp_log && len > sizeof(*hdr)) {
++			char msg[257];
++			size_t n = min_t(size_t, len - sizeof(*hdr), sizeof(msg) - 1);
++
++			memcpy(msg, (const char *)data + sizeof(*hdr), n);
++			msg[n] = '\0';
++			dev_info(battmgr->dev, "ADSP: %s\n", strim(msg));
++		}
++	} else if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
++		   battmgr->variant == QCOM_BATTMGR_X1E80100) {
+ 		qcom_battmgr_sc8280xp_callback(battmgr, data, len);
+-	else
++	} else {
+ 		qcom_battmgr_sm8350_callback(battmgr, data, len);
++	}
+ }
+ 
+ static void qcom_battmgr_enable_worker(struct work_struct *work)
+@@ -1653,6 +1752,158 @@
+ 
+ static char *qcom_battmgr_battery[] = { "battery" };
+ 
++struct qcom_battmgr_adsp_debug_req {
++	struct pmic_glink_hdr hdr;
++	__le32 enable;
++};
++
++static ssize_t charge_mode_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
++	int ret;
++
++	if (!battmgr->service_up)
++		return -EAGAIN;
++
++	mutex_lock(&battmgr->lock);
++	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
++					    BATT_CHARGE_MODE, 0);
++	mutex_unlock(&battmgr->lock);
++	if (ret < 0)
++		return ret;
++
++	return sysfs_emit(buf, "%u\n", battmgr->charge_mode);
++}
++
++static ssize_t charge_mode_store(struct device *dev, struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
++	u32 val;
++	int ret;
++
++	if (!battmgr->service_up)
++		return -EAGAIN;
++	if (kstrtou32(buf, 0, &val))
++		return -EINVAL;
++
++	mutex_lock(&battmgr->lock);
++	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
++					    BATT_CHARGE_MODE, val);
++	mutex_unlock(&battmgr->lock);
++	if (ret < 0)
++		return ret;
++
++	return count;
++}
++static DEVICE_ATTR_RW(charge_mode);
++
++static ssize_t usb_suspend_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
++	int ret;
++
++	if (!battmgr->service_up)
++		return -EAGAIN;
++
++	mutex_lock(&battmgr->lock);
++	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET,
++					    USB_SUSPEND, 0);
++	mutex_unlock(&battmgr->lock);
++	if (ret < 0)
++		return ret;
++
++	return sysfs_emit(buf, "%u\n", battmgr->usb_suspend);
++}
++static DEVICE_ATTR_RO(usb_suspend);
++
++static ssize_t fcc_user_store(struct device *dev, struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
++	u32 val;
++	int ret;
++
++	if (!battmgr->service_up)
++		return -EAGAIN;
++	if (kstrtou32(buf, 0, &val))
++		return -EINVAL;
++
++	mutex_lock(&battmgr->lock);
++	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
++					    BATT_CHG_CTRL_EN, val);
++	mutex_unlock(&battmgr->lock);
++	if (ret < 0)
++		return ret;
++
++	return count;
++}
++static DEVICE_ATTR_WO(fcc_user);
++
++static ssize_t usb_icl_store(struct device *dev, struct device_attribute *attr,
++			     const char *buf, size_t count)
++{
++	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
++	u32 val;
++	int ret;
++
++	if (!battmgr->service_up)
++		return -EAGAIN;
++	if (kstrtou32(buf, 0, &val))
++		return -EINVAL;
++
++	mutex_lock(&battmgr->lock);
++	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++					    USB_INPUT_CURR_LIMIT, val);
++	mutex_unlock(&battmgr->lock);
++	if (ret < 0)
++		return ret;
++
++	return count;
++}
++static DEVICE_ATTR_WO(usb_icl);
++
++static ssize_t adsp_debug_store(struct device *dev, struct device_attribute *attr,
++				const char *buf, size_t count)
++{
++	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
++	struct qcom_battmgr_adsp_debug_req req = {
++		.hdr.owner = cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR),
++		.hdr.type = cpu_to_le32(PMIC_GLINK_REQ_RESP),
++		.hdr.opcode = cpu_to_le32(BATTMGR_ADSP_DEBUG_SET),
++	};
++	u32 val;
++	int ret;
++
++	if (!battmgr->service_up)
++		return -EAGAIN;
++	if (kstrtou32(buf, 0, &val))
++		return -EINVAL;
++
++	req.enable = cpu_to_le32(val);
++	mutex_lock(&battmgr->lock);
++	ret = qcom_battmgr_request(battmgr, &req, sizeof(req));
++	mutex_unlock(&battmgr->lock);
++	if (ret < 0)
++		return ret;
++
++	return count;
++}
++static DEVICE_ATTR_WO(adsp_debug);
++
++static struct attribute *qcom_battmgr_oem_attrs[] = {
++	&dev_attr_charge_mode.attr,
++	&dev_attr_usb_suspend.attr,
++	&dev_attr_fcc_user.attr,
++	&dev_attr_usb_icl.attr,
++	&dev_attr_adsp_debug.attr,
++	NULL,
++};
++
++static const struct attribute_group qcom_battmgr_oem_group = {
++	.attrs = qcom_battmgr_oem_attrs,
++};
++
+ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 			      const struct auxiliary_device_id *id)
+ {
+@@ -1669,6 +1920,7 @@
+ 		return -ENOMEM;
+ 
+ 	battmgr->dev = dev;
++	dev_set_drvdata(dev, battmgr);
+ 
+ 	psy_cfg.drv_data = battmgr;
+ 	psy_cfg.fwnode = dev_fwnode(&adev->dev);
+@@ -1754,6 +2006,10 @@
+ 
+ 	pmic_glink_client_register(battmgr->client);
+ 
++	ret = devm_device_add_group(dev, &qcom_battmgr_oem_group);
++	if (ret)
++		dev_warn(dev, "failed to add oem sysfs group: %d\n", ret);
++
+ 	return 0;
+ }
+ 

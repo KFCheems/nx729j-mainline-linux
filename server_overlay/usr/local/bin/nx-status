@@ -1,0 +1,58 @@
+#!/bin/bash
+# nx-status: One-glance status for Nubia RedMagic 8 Pro (NX729J) Linux Server
+BAT="/sys/class/power_supply/qcom-battmgr-bat"
+USB="/sys/class/power_supply/qcom-battmgr-usb"
+
+echo "=== RedMagic 8 Pro (NX729J) Bare-Metal Mainline Linux Server ==="
+printf "Kernel:   %s\n" "$(uname -srm)"
+printf "Uptime:   %s\n" "$(uptime -p 2>/dev/null || uptime)"
+printf "Memory:   %s\n" "$(free -h | awk '/^Mem:/ {print $3 " / " $2 " (avail " $7 ")"}')"
+printf "Swap/ZR:  %s\n" "$(free -h | awk '/^Swap:/ {print $3 " / " $2}')"
+printf "Rootfs:   %s\n" "$(df -h / | awk 'NR==2 {print $3 " / " $2 " (" $5 " used)"}')"
+
+# CPU max temp
+MAXT=0
+for tz in /sys/class/thermal/thermal_zone*; do
+    t=$(cat "$tz/temp" 2>/dev/null || echo 0)
+    [ "$t" -gt "$MAXT" ] 2>/dev/null && [ "$t" -lt 130000 ] && MAXT=$t
+done
+printf "Max Temp: %.1f C\n" "$(awk -v t="$MAXT" 'BEGIN{printf "%.1f", t/1000.0}')"
+
+# Fan
+HW=""
+for h in /sys/class/hwmon/hwmon*; do
+    [ "$(cat "$h/name" 2>/dev/null)" = "pwmfan" ] && HW="$h" && break
+done
+if [ -n "$HW" ]; then
+    printf "Fan:      PWM=%s/255  RPM=%s\n" "$(cat "$HW/pwm1" 2>/dev/null)" "$(cat "$HW/fan1_input" 2>/dev/null)"
+else
+    echo "Fan:      not found"
+fi
+
+# Battery & Bypass
+if [ -d "$BAT" ]; then
+    CAP=$(cat "$BAT/capacity" 2>/dev/null)
+    ST=$(cat "$BAT/status" 2>/dev/null)
+    BEH=$(cat "$BAT/charge_behaviour" 2>/dev/null)
+    VBAT=$(awk -v v="$(cat "$BAT/voltage_now" 2>/dev/null || echo 0)" 'BEGIN{printf "%.3f", v/1000000.0}')
+    IBAT=$(awk -v v="$(cat "$BAT/current_now" 2>/dev/null || echo 0)" 'BEGIN{printf "%.1f", v/1000.0}')
+    BTMP=$(awk -v v="$(cat "$BAT/temp" 2>/dev/null || echo 0)" 'BEGIN{printf "%.1f", v/10.0}')
+    VUSB=$(awk -v v="$(cat "$USB/voltage_now" 2>/dev/null || echo 0)" 'BEGIN{printf "%.2f", v/1000000.0}')
+    IUSB=$(awk -v v="$(cat "$USB/current_now" 2>/dev/null || echo 0)" 'BEGIN{printf "%.1f", v/1000.0}')
+    printf "Battery:  %s%% (%s)  %sV  %smA  %sC\n" "$CAP" "$ST" "$VBAT" "$IBAT" "$BTMP"
+    printf "Bypass:   %s\n" "$BEH"
+    printf "USB In:   %sV  %smA (online=%s)\n" "$VUSB" "$IUSB" "$(cat "$USB/online" 2>/dev/null)"
+else
+    echo "Battery:  qcom-battmgr not ready"
+fi
+
+# Network
+echo "Network:"
+ip -4 -br addr show 2>/dev/null | awk '$1 != "lo" {printf "  %-10s %-8s %s\n", $1, $2, $3}'
+
+# Services
+echo "Services:"
+for svc in nx729j-serverd ssh docker nx-vnc-desktop nx-novnc; do
+    st=$(systemctl is-active "$svc" 2>/dev/null || echo "n/a")
+    printf "  %-18s %s\n" "$svc" "$st"
+done
