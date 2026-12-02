@@ -1,0 +1,35 @@
+#!/bin/bash
+# nx-net: Show / control Wi-Fi, 4G/5G SIM failover, and Tailscale
+case "${1:-status}" in
+    status)
+        echo "=== Active Default Routes ==="
+        ip -4 route show default
+        echo ""
+        echo "=== NetworkManager Devices ==="
+        nmcli device status
+        echo ""
+        echo "=== ModemManager / SIM ==="
+        mmcli -L 2>/dev/null || echo "ModemManager not ready"
+        if [ -f /run/nx729j-net.json ]; then
+            echo ""
+            echo "=== Failover Telemetry ==="
+            cat /run/nx729j-net.json
+        fi
+        ;;
+    sim)
+        MID=$(mmcli -L 2>/dev/null | grep -oE '/Modem/[0-9]+' | head -n 1 | cut -d/ -f3)
+        if [ -n "$MID" ]; then
+            mmcli -m "$MID"
+        else
+            echo "No modem detected by ModemManager yet (check: systemctl status rmtfs tqftpserv pd-mapper nx-modem-start)"
+        fi
+        ;;
+    apn)
+        [ -z "${2:-}" ] && { echo "Usage: nx-net apn <APN_NAME>"; exit 1; }
+        nmcli connection modify nx-cellular gsm.apn "$2"
+        nmcli connection up nx-cellular
+        ;;
+    *)
+        echo "Usage: nx-net [status | sim | apn <APN_NAME>]"
+        ;;
+esac

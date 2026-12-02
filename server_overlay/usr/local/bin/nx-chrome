@@ -1,0 +1,26 @@
+#!/bin/bash
+# nx-chrome: Start/stop persistent ARM64 Chromium with CDP (:9222) on AI desktop :1
+case "${1:-start}" in
+    start)
+        export DISPLAY=:1
+        GPU_FLAGS="--disable-gpu"
+        [ -e /dev/dri/renderD128 ] && GPU_FLAGS="--use-gl=angle --use-angle=gles --enable-features=UseOzonePlatform"
+        pkill -f "remote-debugging-port=9222" 2>/dev/null || true
+        nohup chromium --no-sandbox --disable-dev-shm-usage $GPU_FLAGS \
+            --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 \
+            --user-data-dir="$HOME/.config/chromium-ai" \
+            about:blank >/tmp/nx-chrome.log 2>&1 &
+        sleep 2
+        curl -s http://127.0.0.1:9222/json/version || echo "Starting... check /tmp/nx-chrome.log"
+        ;;
+    stop)
+        pkill -f "remote-debugging-port=9222" 2>/dev/null || true
+        echo "Chromium CDP stopped"
+        ;;
+    status)
+        curl -s http://127.0.0.1:9222/json/version || echo "Chromium CDP not running"
+        ;;
+    *)
+        echo "Usage: nx-chrome [start | stop | status]"
+        ;;
+esac

@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""
+nx-dashboard: Ultra-lightweight (<15MB RAM) Real-Time Web Control Panel for NX729J Server
+Listens on 0.0.0.0:8088, zero external dependencies (pure Python 3 stdlib).
+"""
+import http.server
+import json
+import os
+import shutil
+import socketserver
+import subprocess
+import urllib.parse
+
+PORT = int(os.environ.get("NX_DASHBOARD_PORT", "8088"))
+
+HTML = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RedMagic 8 Pro · Mainline Linux Server</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--bd:#30363d;--tx:#e6edf3;--mut:#8b949e;--acc:#58a6ff;--ok:#3fb950;--warn:#d29922;--err:#f85149}
+*{box-sizing:border-box}body{margin:0;padding:18px;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:var(--bg);color:var(--tx)}
+h1{font-size:20px;margin:0 0 14px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
+.badge{font-size:12px;padding:3px 9px;border-radius:12px;background:#1f6feb33;color:var(--acc);border:1px solid #1f6feb66}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:14px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:14px}
+.card h2{font-size:13px;text-transform:uppercase;letter-spacing:.6px;color:var(--mut);margin:0 0 10px}
+.kv{display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid #21262d}
+.kv:last-child{border-bottom:none}.v{font-weight:600;font-variant-numeric:tabular-nums}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.err{color:var(--err)}
+.btns{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+button,a.btn{background:#21262d;color:var(--tx);border:1px solid var(--bd);border-radius:6px;padding:6px 10px;font-size:12px;cursor:pointer;text-decoration:none}
+button:hover,a.btn:hover{border-color:var(--acc);color:var(--acc)}
+input[type=range]{width:100%;margin-top:8px}
+pre{background:#0d1117;border:1px solid #21262d;border-radius:6px;padding:8px;overflow:auto;font-size:12px;margin:6px 0 0;max-height:180px}
+</style>
+</head>
+<body>
+<h1>
+  <span>RedMagic 8 Pro (NX729J) · Mainline Linux 6.18.66</span>
+  <span>
+    <a class="btn" id="novnc" href="#" target="_blank">打开 AI 轻量桌面 (noVNC :6080)</a>
+    <span class="badge" id="uplink">Loading...</span>
+  </span>
+</h1>
+<div class="grid">
+  <div class="card"><h2>系统与资源</h2><div id="sys"></div></div>
+  <div class="card">
+    <h2>硬件旁路供电 (充电分离)</h2>
+    <div id="bat"></div>
+    <div class="btns">
+      <button onclick="act('bypass','auto')">智能 45-55%</button>
+      <button onclick="act('bypass','on')">强制旁路</button>
+      <button onclick="act('bypass','discharge')">强制降电</button>
+      <button onclick="act('bypass','off')">正常充电</button>
+    </div>
+  </div>
+  <div class="card">
+    <h2>内置涡轮散热风扇 & RGB 灯效</h2>
+    <div id="fan"></div>
+    <input type="range" id="pwm" min="0" max="255" value="0" onchange="act('fan',this.value)">
+    <div class="btns">
+      <button onclick="act('fan','auto')">自动温控</button>
+      <button onclick="act('fan','0')">停转</button>
+      <button onclick="act('fan','128')">50%</button>
+      <button onclick="act('fan','255')">满速 24k</button>
+    </div>
+    <div class="btns">
+      <button onclick="act('rgb','green')">RGB 绿</button>
+      <button onclick="act('rgb','blue')">RGB 蓝</button>
+      <button onclick="act('rgb','cyan')">RGB 青</button>
+      <button onclick="act('rgb','red')">RGB 红</button>
+      <button onclick="act('rgb','off')">RGB 关</button>
+      <button onclick="act('oled','off')">OLED 黑屏</button>
+    </div>
+  </div>
+  <div class="card"><h2>网络 & 4G/5G SIM 永不断网</h2><div id="net"></div></div>
+  <div class="card" style="grid-column:1/-1"><h2>Docker 容器 & 核心服务</h2><pre id="docker">Loading...</pre></div>
+</div>
+<script>
+document.getElementById('novnc').href = location.protocol + '//' + location.hostname + ':6080/vnc.html';
+const row = (k,v,cls='') => `<div class="kv"><span>${k}</span><span class="v ${cls}">${v}</span></div>`;
+async function act(type, val){
+  await fetch('/api/control', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({type, val:String(val)})});
+  setTimeout(refresh, 400);
+}
+async function refresh(){
+  try {
+    const d = await (await fetch('/api/status')).json();
+    const s = d.server || {}, b = s.battery || {}, u = s.usb || {}, f = s.fan || {}, n = d.net || {}, m = n.modem || {};
+    document.getElementById('uplink').textContent = (n.online ? '在线 · ' : '离线 · ') + (n.active_uplink || 'local');
+    document.getElementById('sys').innerHTML =
+      row('CPU 最高温度', (s.cpu_max_temp_c ?? '-') + ' °C', s.cpu_max_temp_c > 68 ? 'err' : 'ok') +
+      row('1分钟负载', s.load1 ?? '-') +
+      row('内存 (可用)', `${d.mem_used_mb} / ${d.mem_total_mb} MB (${d.mem_avail_mb} MB 可用)`) +
+      row('ZRAM 压缩内存', `${d.swap_used_mb} / ${d.swap_total_mb} MB`) +
+      row('UFS 4.0 磁盘', `${d.disk_used_gb} / ${d.disk_total_gb} GB`) +
+      row('GPU / 蓝牙', `DRM:${d.gpu_ready?'OK':'OFF'} · BT:${d.bt_ready?'OK':'OFF'}`);
+    document.getElementById('bat').innerHTML =
+      row('电池电量', (b.capacity_pct ?? '-') + '% (' + (b.status || '-') + ')') +
+      row('旁路模式', b.charge_behaviour || '-', b.charge_behaviour==='inhibit-charge'?'ok':'warn') +
+      row('电池电压 / 电流', `${b.voltage_mv ?? '-'} mV / ${b.current_ma ?? '-'} mA`) +
+      row('USB 供电输入', `${u.voltage_mv ?? '-'} mV / ${u.current_ma ?? '-'} mA (${u.online?'在线':'断电'})`, u.online?'ok':'err') +
+      row('电池温度', (b.temp_c ?? '-') + ' °C');
+    document.getElementById('fan').innerHTML =
+      row('风扇模式', f.mode || 'auto') +
+      row('PWM / 实测转速', `${f.pwm ?? 0}/255 · ${f.rpm ?? 0} RPM`) +
+      row('RGB 状态灯', (s.rgb && s.rgb.available) ? s.rgb.color : 'N/A');
+    document.getElementById('pwm').value = f.pwm || 0;
+    document.getElementById('net').innerHTML =
+      row('当前出口', `${n.active_uplink || '-'} (${n.active_dev || '-'})`, n.online?'ok':'warn') +
+      row('Tailscale IP', n.tailscale_ip || '未登录') +
+      row('SIM 移动网络', m ? `${m.operator_name||m.operator_code||'SIM'} · ${m.state} · ${m.signal_pct}%` : '未检测到调制解调器') +
+      row('本机 IP', Object.entries(n.interfaces||{}).map(([k,v])=>`${k}:${v.split('/')[0]}`).join(' | ') || '-');
+    document.getElementById('docker').textContent = d.docker || '(no containers)';
+  } catch(e){}
+}
+refresh(); setInterval(refresh, 3000);
+</script>
+</body></html>
+"""
+
+
+def get_mem_info():
+    m = {}
+    try:
+        for line in open("/proc/meminfo"):
+            k, v = line.split(":", 1)
+            m[k.strip()] = int(v.strip().split()[0]) // 1024
+    except Exception:
+        pass
+    tot = m.get("MemTotal", 0)
+    avail = m.get("MemAvailable", 0)
+    stot = m.get("SwapTotal", 0)
+    sfree = m.get("SwapFree", 0)
+    return tot, max(0, tot - avail), avail, stot, max(0, stot - sfree)
+
+
+def run_out(cmd):
+    try:
+        return subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT, timeout=3).strip()
+    except Exception:
+        return ""
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _json(self, obj, code=200):
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_HEAD(self):
+        if self.path in ("/", "/index", "/index.html"):
+            b = HTML.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            return
+        if self.path == "/api/status":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            return
+        self.send_error(404)
+
+    def do_GET(self):
+        if self.path == "/" or self.path.startswith("/index"):
+            b = HTML.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+            return
+        if self.path == "/api/status":
+            mt, mu, ma, st, su = get_mem_info()
+            du = shutil.disk_usage("/")
+            srv = json.load(open("/run/nx729j-serverd.json")) if os.path.exists("/run/nx729j-serverd.json") else {}
+            net = json.load(open("/run/nx729j-net.json")) if os.path.exists("/run/nx729j-net.json") else {}
+            dk = run_out(["docker", "ps", "-a", "--format", "table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"])
+            self._json({
+                "server": srv,
+                "net": net,
+                "mem_total_mb": mt, "mem_used_mb": mu, "mem_avail_mb": ma,
+                "swap_total_mb": st, "swap_used_mb": su,
+                "disk_total_gb": round(du.total / (1024**3), 1),
+                "disk_used_gb": round(du.used / (1024**3), 1),
+                "gpu_ready": os.path.exists("/dev/dri/renderD128"),
+                "bt_ready": os.path.isdir("/sys/class/bluetooth/hci0"),
+                "docker": dk,
+            })
+            return
+        self.send_error(404)
+
+    def do_POST(self):
+        if self.path == "/api/control":
+            ln = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(ln) or b"{}")
+            t, v = body.get("type", ""), body.get("val", "")
+            allowed = {
+                "fan": ["/usr/local/bin/nx-fan", v],
+                "bypass": ["/usr/local/bin/nx-bypass", v],
+                "rgb": ["/usr/local/bin/nx-rgb", v],
+                "oled": ["/usr/local/bin/nx-oled", v],
+            }
+            if t in allowed and all(c.isalnum() or c in "-_#" for c in v):
+                out = run_out(allowed[t])
+                self._json({"ok": True, "output": out})
+            else:
+                self._json({"ok": False}, 400)
+            return
+        self.send_error(404)
+
+
+if __name__ == "__main__":
+    socketserver.TCPServer.allow_reuse_address = True
+    with socketserver.ThreadingTCPServer(("0.0.0.0", PORT), Handler) as httpd:
+        httpd.serve_forever()

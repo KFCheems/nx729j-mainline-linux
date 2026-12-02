@@ -1,0 +1,12 @@
+[Unit]
+Description=Initialize WCN7850 Bluetooth BDADDR and power on hci0
+After=bluetooth.service nx-modem-start.service
+Wants=bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/nx-bt-init.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

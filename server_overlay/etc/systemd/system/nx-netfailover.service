@@ -1,0 +1,12 @@
+[Unit]
+Description=RedMagic 8 Pro Always-Online Wi-Fi -> 4G/5G SIM Cellular Failover
+After=NetworkManager.service ModemManager.service nx-modem-start.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/sbin/nx-netfailover
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

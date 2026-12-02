@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""
+nx-netfailover: Always-Online Network Failover Manager for RedMagic 8 Pro (NX729J)
+Priority:
+  1. Wired USB-C Dock Ethernet (route-metric 50)
+  2. Wi-Fi (wlan0, route-metric 100)
+  3. 4G/5G SIM Cellular via ModemManager + NetworkManager (nx-cellular, route-metric 400)
+Whenever Wi-Fi is absent or disconnected, cellular stays automatically connected
+so the server NEVER loses internet connectivity (Tailscale/SSH/AI agents stay reachable).
+"""
+import json
+import logging
+import os
+import re
+import signal
+import subprocess
+import time
+
+STATE_FILE = "/run/nx729j-net.json"
+CELL_CON = "nx-cellular"
+RUNNING = True
+
+# Automatic APN mapping by MCC+MNC (China carriers + generic fallback)
+APN_BY_MCCMNC = {
+    "46000": "cmnet",
+    "46002": "cmnet",
+    "46004": "cmnet",
+    "46007": "cmnet",
+    "46008": "cmnet",
+    "46001": "3gnet",
+    "46006": "3gnet",
+    "46009": "3gnet",
+    "46003": "ctnet",
+    "46005": "ctnet",
+    "46011": "ctnet",
+    "46015": "cbnet",
+}
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [nx-netfailover] %(levelname)s: %(message)s",
+)
+log = logging.getLogger("nx-netfailover")
+
+
+def handle_sig(_s, _f):
+    global RUNNING
+    RUNNING = False
+
+
+def run(cmd, timeout=10):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except Exception as e:
+        return -1, "", str(e)
+
+
+def get_modem_info():
+    rc, out, _ = run(["mmcli", "-L"])
+    if rc != 0 or "/Modem/" not in out:
+        return None
+    m = re.search(r"/org/freedesktop/ModemManager1/Modem/(\d+)", out)
+    if not m:
+        return None
+    mid = m.group(1)
+    rc2, info, _ = run(["mmcli", "-m", mid, "-J"])
+    if rc2 == 0 and info.startswith("{"):
+        try:
+            d = json.loads(info).get("modem", {})
+            g = d.get("generic", {})
+            gpp = d.get("3gpp", {})
+            sim_path = g.get("sim", "")
+            sim_op_code = ""
+            m_sim = re.search(r"/SIM/(\d+)$", sim_path or "")
+            if m_sim:
+                rc_s, sinfo, _ = run(["mmcli", "-i", m_sim.group(1), "-J"])
+                if rc_s == 0 and sinfo.startswith("{"):
+                    try:
+                        sim_op_code = json.loads(sinfo).get("sim", {}).get("properties", {}).get("operator-code", "")
+                    except Exception:
+                        pass
+            return {
+                "id": mid,
+                "state": g.get("state", "unknown"),
+                "signal_pct": int(g.get("signal-quality", {}).get("value", 0) or 0),
+                "access_tech": g.get("access-technologies", []),
+                "operator_name": gpp.get("operator-name", ""),
+                "operator_code": sim_op_code or gpp.get("operator-code", ""),
+                "registration_state": gpp.get("registration-state", ""),
+                "sim_present": bool(sim_path not in ("", "--")),
+                "primary_port": g.get("primary-port", ""),
+            }
+        except Exception:
+            pass
+    return {"id": mid, "state": "detected", "signal_pct": 0, "operator_name": "", "operator_code": "", "sim_present": True}
+
+
+def ensure_cellular_profile(apn):
+    rc, out, _ = run(["nmcli", "-t", "-f", "NAME", "connection", "show"])
+    exists = CELL_CON in out.splitlines() if rc == 0 else False
+    if not exists:
+        cmd = [
+            "nmcli", "connection", "add",
+            "type", "gsm",
+            "con-name", CELL_CON,
+            "ifname", "*",
+            "connection.autoconnect", "yes",
+            "connection.autoconnect-retries", "0",
+            "ipv4.route-metric", "400",
+            "ipv6.route-metric", "400",
+        ]
+        if apn:
+            cmd += ["gsm.apn", apn]
+        rc2, _, err = run(cmd)
+        if rc2 == 0:
+            log.info("Created NetworkManager cellular profile %s (apn=%s, metric=400)", CELL_CON, apn or "auto")
+        else:
+            log.warning("Failed creating %s: %s", CELL_CON, err)
+    else:
+        mod = [
+            "nmcli", "connection", "modify", CELL_CON,
+            "connection.autoconnect", "yes",
+            "ipv4.route-metric", "400",
+            "ipv6.route-metric", "400",
+        ]
+        if apn:
+            mod += ["gsm.apn", apn]
+        run(mod)
+
+
+def enforce_wifi_metrics():
+    rc, out, _ = run(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show"])
+    if rc != 0:
+        return
+    for line in out.splitlines():
+        if ":" not in line:
+            continue
+        name, ctype = line.rsplit(":", 1)
+        if ctype == "802-11-wireless":
+            run(["nmcli", "connection", "modify", name, "ipv4.route-metric", "100", "ipv6.route-metric", "100"])
+        elif ctype == "802-3-ethernet":
+            run(["nmcli", "connection", "modify", name, "ipv4.route-metric", "50", "ipv6.route-metric", "50"])
+
+
+def get_active_uplink():
+    rc, out, _ = run(["ip", "-4", "route", "show", "default"])
+    if rc != 0 or not out:
+        return "none", ""
+    # Pick lowest-metric default route
+    best_dev, best_metric = "", 999999
+    for line in out.splitlines():
+        m_dev = re.search(r"\bdev\s+(\S+)", line)
+        m_met = re.search(r"\bmetric\s+(\d+)", line)
+        if m_dev:
+            met = int(m_met.group(1)) if m_met else 0
+            if met < best_metric:
+                best_metric = met
+                best_dev = m_dev.group(1)
+    if best_dev.startswith("wl"):
+        return "wifi", best_dev
+    if best_dev.startswith(("ww", "rmnet", "cdc-wdm", "qmimux", "qmapmux")):
+        return "cellular", best_dev
+    if best_dev == "usb0":
+        return "usb-nat", best_dev
+    if best_dev:
+        return "ethernet", best_dev
+    return "none", ""
+
+
+def get_ip_map():
+    rc, out, _ = run(["ip", "-4", "-br", "addr", "show"])
+    ips = {}
+    if rc == 0:
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[0] != "lo":
+                ips[parts[0]] = parts[2]
+    return ips
+
+
+def get_tailscale_ip():
+    rc, out, _ = run(["tailscale", "ip", "-4"])
+    return out.splitlines()[0] if rc == 0 and out else ""
+
+
+def main():
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+    log.info("Starting nx-netfailover (Wi-Fi metric=100 -> 4G/5G SIM metric=400)")
+
+    profile_configured_apn = None
+
+    while RUNNING:
+        enforce_wifi_metrics()
+        modem = get_modem_info()
+
+        if modem and modem.get("sim_present"):
+            mid = modem["id"]
+            if modem.get("state") in ("disabled", "locked"):
+                run(["mmcli", "-m", mid, "-e"])
+            op_code = modem.get("operator_code", "")
+            apn = APN_BY_MCCMNC.get(op_code, "")
+            if profile_configured_apn != (apn or "auto"):
+                ensure_cellular_profile(apn)
+                profile_configured_apn = apn or "auto"
+
+            # Keep cellular connection UP as automatic failover (metric 400 stays idle while Wi-Fi is metric 100)
+            rc_a, act, _ = run(["nmcli", "-t", "-f", "NAME", "connection", "show", "--active"])
+            if rc_a == 0 and CELL_CON not in act.splitlines():
+                if modem.get("state") in ("enabled", "registered", "searching"):
+                    log.info("Activating standby cellular failover %s (state=%s, op=%s)...",
+                             CELL_CON, modem.get("state"), modem.get("operator_name") or op_code)
+                    run(["nmcli", "connection", "up", CELL_CON], timeout=25)
+
+        uplink, uplink_dev = get_active_uplink()
+        # Quick internet ping check (1 packet, 2s timeout)
+        rc_p, _, _ = run(["ping", "-c", "1", "-W", "2", "223.5.5.5"], timeout=4)
+
+        state = {
+            "timestamp": int(time.time()),
+            "online": rc_p == 0,
+            "active_uplink": uplink,
+            "active_dev": uplink_dev,
+            "interfaces": get_ip_map(),
+            "tailscale_ip": get_tailscale_ip(),
+            "modem": modem,
+        }
+        try:
+            tmp = STATE_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(state, f, indent=2)
+            os.replace(tmp, STATE_FILE)
+        except OSError:
+            pass
+
+        time.sleep(15)
+
+
+if __name__ == "__main__":
+    main()

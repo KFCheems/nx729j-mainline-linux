@@ -1,0 +1,12 @@
+[Unit]
+Description=Ordered Qualcomm SM8550 Modem (MPSS/IPA), Bluetooth & GPU Bring-up
+After=local-fs.target systemd-udevd.service rmtfs.service tqftpserv.service pd-mapper.service
+Before=ModemManager.service nx-netfailover.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nx-modem-start.sh
+
+[Install]
+WantedBy=multi-user.target

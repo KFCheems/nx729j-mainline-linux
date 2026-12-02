@@ -10,7 +10,6 @@ printf "Memory:   %s\n" "$(free -h | awk '/^Mem:/ {print $3 " / " $2 " (avail " 
 printf "Swap/ZR:  %s\n" "$(free -h | awk '/^Swap:/ {print $3 " / " $2}')"
 printf "Rootfs:   %s\n" "$(df -h / | awk 'NR==2 {print $3 " / " $2 " (" $5 " used)"}')"
 
-# CPU max temp
 MAXT=0
 for tz in /sys/class/thermal/thermal_zone*; do
     t=$(cat "$tz/temp" 2>/dev/null || echo 0)
@@ -18,7 +17,6 @@ for tz in /sys/class/thermal/thermal_zone*; do
 done
 printf "Max Temp: %.1f C\n" "$(awk -v t="$MAXT" 'BEGIN{printf "%.1f", t/1000.0}')"
 
-# Fan
 HW=""
 for h in /sys/class/hwmon/hwmon*; do
     [ "$(cat "$h/name" 2>/dev/null)" = "pwmfan" ] && HW="$h" && break
@@ -28,8 +26,11 @@ if [ -n "$HW" ]; then
 else
     echo "Fan:      not found"
 fi
+printf "Hardware: GPU=%s  BT=%s  RGB=%s\n" \
+    "$([ -e /dev/dri/renderD128 ] && echo 'Adreno740' || echo 'off')" \
+    "$([ -d /sys/class/bluetooth/hci0 ] && echo 'hci0' || echo 'off')" \
+    "$(cat /run/nx-rgb.state 2>/dev/null || echo 'off')"
 
-# Battery & Bypass
 if [ -d "$BAT" ]; then
     CAP=$(cat "$BAT/capacity" 2>/dev/null)
     ST=$(cat "$BAT/status" 2>/dev/null)
@@ -42,17 +43,15 @@ if [ -d "$BAT" ]; then
     printf "Battery:  %s%% (%s)  %sV  %smA  %sC\n" "$CAP" "$ST" "$VBAT" "$IBAT" "$BTMP"
     printf "Bypass:   %s\n" "$BEH"
     printf "USB In:   %sV  %smA (online=%s)\n" "$VUSB" "$IUSB" "$(cat "$USB/online" 2>/dev/null)"
-else
-    echo "Battery:  qcom-battmgr not ready"
 fi
 
-# Network
 echo "Network:"
-ip -4 -br addr show 2>/dev/null | awk '$1 != "lo" {printf "  %-10s %-8s %s\n", $1, $2, $3}'
+ip -4 -br addr show 2>/dev/null | awk '$1 != "lo" {printf "  %-12s %-8s %s\n", $1, $2, $3}'
+TSIP=$(tailscale ip -4 2>/dev/null | head -n 1 || true)
+[ -n "$TSIP" ] && printf "  %-12s %-8s %s\n" "tailscale" "UP" "$TSIP"
 
-# Services
 echo "Services:"
-for svc in nx729j-serverd ssh docker nx-vnc-desktop nx-novnc; do
+for svc in nx729j-serverd nx-modem-start nx-netfailover nx-dashboard ssh docker nx-vnc-desktop nx-novnc tailscaled ModemManager; do
     st=$(systemctl is-active "$svc" 2>/dev/null || echo "n/a")
     printf "  %-18s %s\n" "$svc" "$st"
 done

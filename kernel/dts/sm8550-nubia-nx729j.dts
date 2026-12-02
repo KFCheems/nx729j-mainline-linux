@@ -48,6 +48,7 @@
 
 	aliases {
 		serial0 = &uart7;
+		serial1 = &uart14;
 	};
 
 	chosen {
@@ -585,13 +586,10 @@
 /* Disable unused media/audio/crypto blocks for clean headless server bring-up */
 &camcc { status = "disabled"; };
 &dispcc { status = "disabled"; };
-&gpucc { status = "disabled"; };
 &videocc { status = "disabled"; };
 &rng { status = "disabled"; };
 &cryptobam { status = "disabled"; };
 &crypto { status = "disabled"; };
-&gmu { status = "disabled"; };
-&adreno_smmu { status = "disabled"; };
 &lpass_wsa2macro { status = "disabled"; };
 &lpass_rxmacro { status = "disabled"; };
 &lpass_txmacro { status = "disabled"; };
@@ -599,6 +597,35 @@
 &lpass_vamacro { status = "disabled"; };
 &lpass_tlmm { status = "disabled"; };
 &nsp_noc { status = "disabled"; };
+
+/* Adreno 740 GPU (headless DRM render node for Freedreno / Chromium accel) */
+&gpu {
+	status = "okay";
+
+	zap-shader {
+		firmware-name = "qcom/sm8550/nubia/nx729j/a740_zap.mbn";
+	};
+};
+
+/* Snapdragon X70 5G/4G Internal Modem (MPSS) + IPA cellular data path */
+&ipa {
+	qcom,gsi-loader = "self";
+	memory-region = <&ipa_fw_mem>;
+	firmware-name = "qcom/sm8550/nubia/nx729j/ipa_fws.mbn";
+	status = "okay";
+};
+
+&remoteproc_mpss {
+	firmware-name = "qcom/sm8550/nubia/nx729j/modem.mbn",
+			"qcom/sm8550/nubia/nx729j/modem_dtb.mbn";
+	status = "okay";
+};
+
+/* RedMagic RGB Fan/Logo LED MCU (Awinic AW22127 @ 0x6a, reset TLMM GPIO14) */
+&i2c0 {
+	clock-frequency = <400000>;
+	status = "okay";
+};
 
 &pcie0 {
 	wake-gpios = <&tlmm 96 GPIO_ACTIVE_HIGH>;
@@ -684,6 +711,28 @@
 	status = "okay";
 };
 
+&qupv3_id_1 {
+	status = "okay";
+};
+
+&uart14 {
+	status = "okay";
+
+	bluetooth {
+		compatible = "qcom,wcn7850-bt";
+
+		vddrfacmn-supply = <&vreg_pmu_rfa_cmn>;
+		vddaon-supply = <&vreg_pmu_aon_0p59>;
+		vddwlcx-supply = <&vreg_pmu_wlcx_0p8>;
+		vddwlmx-supply = <&vreg_pmu_wlmx_0p85>;
+		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
+		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
+		vddrfa1p8-supply = <&vreg_pmu_rfa_1p8>;
+
+		max-speed = <3200000>;
+	};
+};
+
 &remoteproc_adsp {
 	firmware-name = "qcom/sm8550/nubia/nx729j/adsp.mbn",
 			"qcom/sm8550/nubia/nx729j/adsp_dtb.mbn";
@@ -725,6 +774,14 @@
 		function = "gpio";
 		drive-strength = <8>;
 		bias-pull-down;
+	};
+
+	/* Keep Awinic AW22127 RGB Fan LED MCU (i2c0 @ 0x6a) out of reset */
+	rgb-led-en-hog {
+		gpio-hog;
+		gpios = <14 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "aw22127-reset-n";
 	};
 };
 

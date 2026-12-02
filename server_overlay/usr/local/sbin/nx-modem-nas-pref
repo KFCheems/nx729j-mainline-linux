@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+# nx-modem-nas-pref: force the Qualcomm modem into a data-only UE profile.
+#
+# Without an IMS/VoNR stack on Linux, a "voice-centric" UE is required by
+# 3GPP TS 24.501 to leave 5G SA after ~120 s to look for voice service.
+# This sends QMI NAS SET_SYSTEM_SELECTION_PREFERENCE (0x0033) over QRTR with:
+#   TLV 0x17 Change Duration     = 1 (permanent)
+#   TLV 0x18 Service Domain Pref = 1 (PS only)
+#   TLV 0x21 Usage Preference    = 2 (data centric)
+# Talks to the modem directly via AF_QIPCRTR, so it works while
+# ModemManager holds its own QMI clients.
+import ctypes
+import socket
+import struct
+import sys
+import time
+
+AF_QIPCRTR = 42
+QRTR_PORT_CTRL = 0xFFFFFFFE
+QRTR_TYPE_NEW_SERVER = 4
+QRTR_TYPE_NEW_LOOKUP = 10
+QMI_SVC_NAS = 3
+
+
+class SockAddrQrtr(ctypes.Structure):
+    _fields_ = [("family", ctypes.c_uint16),
+                ("node", ctypes.c_uint32),
+                ("port", ctypes.c_uint32)]
+
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+
+
+def lookup_nas(fd, local_node):
+    pkt = struct.pack("<IIIII", QRTR_TYPE_NEW_LOOKUP, QMI_SVC_NAS, 0, 0, 0)
+    ctl = SockAddrQrtr(AF_QIPCRTR, local_node, QRTR_PORT_CTRL)
+    libc.sendto(fd, pkt, len(pkt), 0, ctypes.byref(ctl), ctypes.sizeof(ctl))
+    buf = ctypes.create_string_buffer(2048)
+    src = SockAddrQrtr()
+    for _ in range(32):
+        sl = ctypes.c_uint32(ctypes.sizeof(src))
+        r = libc.recvfrom(fd, buf, len(buf), 0, ctypes.byref(src), ctypes.byref(sl))
+        if r <= 0:
+            return None
+        if r < 20:
+            continue
+        ptype, svc, _inst, node, port = struct.unpack_from("<IIIII", buf.raw)
+        if ptype == QRTR_TYPE_NEW_SERVER and svc == QMI_SVC_NAS and port:
+            return node, port
+        if ptype == QRTR_TYPE_NEW_SERVER and svc == 0 and node == 0 and port == 0:
+            return None
+    return None
+
+
+def set_pref():
+    fd = libc.socket(AF_QIPCRTR, socket.SOCK_DGRAM, 0)
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), "socket(AF_QIPCRTR)")
+    try:
+        me = SockAddrQrtr()
+        sl = ctypes.c_uint32(ctypes.sizeof(me))
+        libc.getsockname(fd, ctypes.byref(me), ctypes.byref(sl))
+        tv = struct.pack("ll", 3, 0)
+        libc.setsockopt(fd, socket.SOL_SOCKET, socket.SO_RCVTIMEO, tv, len(tv))
+
+        nas = lookup_nas(fd, me.node)
+        if not nas:
+            return None
+
+        tlvs = (struct.pack("<BHB", 0x17, 1, 1) +
+                struct.pack("<BHI", 0x18, 4, 1) +
+                struct.pack("<BHI", 0x21, 4, 2))
+        req = struct.pack("<BHHH", 0x00, 0x4E58, 0x0033, len(tlvs)) + tlvs
+        dst = SockAddrQrtr(AF_QIPCRTR, nas[0], nas[1])
+        libc.sendto(fd, req, len(req), 0, ctypes.byref(dst), ctypes.sizeof(dst))
+
+        buf = ctypes.create_string_buffer(2048)
+        src = SockAddrQrtr()
+        for _ in range(8):
+            sl = ctypes.c_uint32(ctypes.sizeof(src))
+            r = libc.recvfrom(fd, buf, len(buf), 0, ctypes.byref(src), ctypes.byref(sl))
+            if r <= 0:
+                return None
+            if (src.node, src.port) != nas or r < 7:
+                continue
+            _flags, _txn, mid, mlen = struct.unpack_from("<BHHH", buf.raw)
+            payload = buf.raw[7:7 + mlen]
+            if mid == 0x0033 and len(payload) >= 7 and payload[0] == 0x02:
+                return struct.unpack_from("<HH", payload, 3)
+        return None
+    finally:
+        libc.close(fd)
+
+
+def main():
+    # The modem's NAS service appears a few seconds after MPSS boots.
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        try:
+            res = set_pref()
+        except OSError as e:
+            res = None
+            print(f"[nx-modem-nas-pref] {e}", file=sys.stderr)
+        if res is not None:
+            result, error = res
+            if result == 0:
+                print("[nx-modem-nas-pref] usage=data-centric domain=ps-only applied")
+                return 0
+            print(f"[nx-modem-nas-pref] modem returned error {error}", file=sys.stderr)
+            return 1
+        time.sleep(3)
+    print("[nx-modem-nas-pref] NAS service not reachable", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

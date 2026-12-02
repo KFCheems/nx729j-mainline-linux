@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""
+nx-rgb: Pure-Python I2C controller for RedMagic 8 Pro (NX729J) Awinic AW22127 RGB Fan LEDs.
+Hardware: qupv3_se0_i2c (/dev/i2c-0), addr 0x6a, reset TLMM GPIO14.
+Reverse-engineered from stock zte_led.ko + fan_led_on.bin / fan_led_off.bin.
+"""
+import os
+import subprocess
+import sys
+import time
+
+I2C_BUS = 0
+I2C_ADDR = 0x6A
+RESET_GPIO = 14
+STATE_FILE = "/run/nx-rgb.state"
+
+COLORS = {
+    "off":    (0, 0, 0),
+    "red":    (180, 0, 0),
+    "green":  (0, 140, 0),
+    "blue":   (0, 40, 200),
+    "cyan":   (0, 140, 160),
+    "yellow": (160, 120, 0),
+    "amber":  (180, 70, 0),
+    "purple": (130, 0, 180),
+    "white":  (120, 120, 120),
+    "max":    (255, 255, 255),
+}
+
+
+def find_tlmm_chip():
+    for d in sorted(os.listdir("/sys/bus/gpio/devices")):
+        p = f"/sys/bus/gpio/devices/{d}/of_node/compatible"
+        try:
+            compat = open(p).read()
+            if "tlmm" in compat or "f100000.pinctrl" in os.path.realpath(f"/sys/bus/gpio/devices/{d}"):
+                return d
+        except OSError:
+            pass
+    # Fallback: pick chip with >100 lines (SM8550 TLMM has 211 lines)
+    try:
+        out = subprocess.check_output(["gpiodetect"], text=True, stderr=subprocess.DEVNULL)
+        for line in out.splitlines():
+            if "pinctrl" in line or "211 lines" in line:
+                return line.split()[0]
+    except Exception:
+        pass
+    return "gpiochip9"
+
+
+def hw_reset_high():
+    # If DTS rgb-led-en-hog already holds TLMM GPIO14 high, gpioset will return EBUSY (which is good!).
+    chip = find_tlmm_chip()
+    subprocess.run(["gpioset", "-c", chip, "-t", "5ms,0", f"{RESET_GPIO}=1"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(0.01)
+
+
+def open_bus():
+    import smbus
+    return smbus.SMBus(I2C_BUS)
+
+
+def probe():
+    try:
+        bus = open_bus()
+        # Select page 0, read chip ID register 0x00
+        bus.write_byte_data(I2C_ADDR, 0xFF, 0x00)
+        chip_id = bus.read_byte_data(I2C_ADDR, 0x00)
+        return chip_id
+    except Exception:
+        hw_reset_high()
+        try:
+            bus = open_bus()
+            bus.write_byte_data(I2C_ADDR, 0xFF, 0x00)
+            return bus.read_byte_data(I2C_ADDR, 0x00)
+        except Exception as e:
+            return None
+
+
+def set_rgb(r: int, g: int, b: int):
+    bus = open_bus()
+    try:
+        bus.write_byte_data(I2C_ADDR, 0xFF, 0x00)
+    except OSError:
+        hw_reset_high()
+        bus.write_byte_data(I2C_ADDR, 0xFF, 0x00)
+
+    if r == 0 and g == 0 and b == 0:
+        # Match stock fan_led_off.bin + aw22xxx_cfg_led_off
+        bus.write_byte_data(I2C_ADDR, 0x0C, 0x03)
+        for reg in (0xAC, 0xAD, 0xAE, 0xCC, 0xCD, 0xCE):
+            bus.write_byte_data(I2C_ADDR, 0x05, reg)
+            bus.write_byte_data(I2C_ADDR, 0x06, 0x00)
+            bus.write_byte_data(I2C_ADDR, 0x04, 0x07)
+        bus.write_byte_data(I2C_ADDR, 0x05, 0x00)
+        bus.write_byte_data(I2C_ADDR, 0x04, 0x01)
+        bus.write_byte_data(I2C_ADDR, 0x02, 0x00)
+    else:
+        # Enable chip, set safe IMAX (0x07 = 15mA), write both fan RGB LEDs (0xac..0xae & 0xcc..0xce)
+        bus.write_byte_data(I2C_ADDR, 0x02, 0x01)
+        bus.write_byte_data(I2C_ADDR, 0x0B, 0x07)
+        bus.write_byte_data(I2C_ADDR, 0x0C, 0x03)
+        for reg, val in ((0xAC, r), (0xAD, g), (0xAE, b),
+                         (0xCC, r), (0xCD, g), (0xCE, b)):
+            bus.write_byte_data(I2C_ADDR, 0x05, reg)
+            bus.write_byte_data(I2C_ADDR, 0x06, val & 0xFF)
+            bus.write_byte_data(I2C_ADDR, 0x04, 0x07)
+
+    try:
+        with open(STATE_FILE, "w") as f:
+            f.write(f"#{r:02x}{g:02x}{b:02x}\n")
+    except OSError:
+        pass
+
+
+def main():
+    arg = sys.argv[1].lower() if len(sys.argv) > 1 else "status"
+    if arg == "status":
+        cid = probe()
+        cur = open(STATE_FILE).read().strip() if os.path.exists(STATE_FILE) else "unknown"
+        print(f"aw22127_chip_id={hex(cid) if cid is not None else 'not_found'} color={cur}")
+        return
+    if arg == "probe":
+        cid = probe()
+        print(f"chip_id={hex(cid) if cid is not None else 'NONE'}")
+        sys.exit(0 if cid is not None else 1)
+
+    if arg in COLORS:
+        r, g, b = COLORS[arg]
+    elif len(arg.lstrip("#")) == 6:
+        h = arg.lstrip("#")
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    elif len(sys.argv) == 4:
+        r, g, b = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+    else:
+        print(f"Usage: nx-rgb [status|probe|{'|'.join(COLORS.keys())}|#RRGGBB|R G B]")
+        sys.exit(1)
+
+    set_rgb(r, g, b)
+    print(f"Set fan RGB -> #{r:02x}{g:02x}{b:02x}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,454 @@
+From: NX729J Mainline Linux Project <nx729j@localhost>
+Subject: [PATCH] net: ipa: fix IPA v5.5 (SM8550) endpoints, registers, QMI init, and QSB config
+
+Fixes required to bring up full 5G SA / LTE cellular data path (rmnet_ipa0)
+on Qualcomm SM8550 (IPA v5.5) with stock MPSS firmware:
+
+1. ipa_data-v5.5.c:
+   - Fix SM8550 IPA v5.5 endpoint/GSI channel mapping (upstream had IPA v5.2
+     values): AP_LAN_RX -> EP 17 / CH 14, AP_MODEM_RX -> EP 24 / CH 1,
+     MODEM_AP_RX -> EP 22 / CH 7.
+   - Set tx_instance = 1 for AP_MODEM_RX (EP 24) to route through IPA TX1.
+   - Remove bogus IPA_MEM_AP_V4_FILTER / IPA_MEM_AP_V6_FILTER entries that
+     overlapped IPA_MEM_STATS_TETHERING and IPA_MEM_STATS_FILTER_ROUTE.
+   - Use SM8550 IMEM/SMEM sizes (imem_size = 0x2000, smem_size = 0xb000).
+2. ipa_reg-v5.5.c / ipa_reg.{c,h} / ipa_endpoint.{c,h}:
+   - Fix ENDP_ROUTER_CACHE_CFG offset (0x1060 -> 0x1070 on IPA v5.5).
+   - Add ENDP_INIT_PROD_CFG (0x106c, TX_INSTANCE bit 0) for IPA v5.5+.
+3. ipa_qmi.{c,h} / ipa_qmi_msg.{c,h} / ipa_mem.c / ipa.h:
+   - Send IPA v5.5 required QMI_IPA_INIT_MODEM_DRIVER_REQ TLVs
+     (hw_flt_stats, ipa_smem_info, periph_stats_smem_info) and pass
+     unbiased quota/drop stats sizes on v5.5+.
+4. ipa_main.c:
+   - Fix GEN_QMB_1_MAX_READS overwriting GEN_QMB_0_MAX_READS (`val =` -> `val |=`).
+
+---
+--- a/drivers/net/ipa/data/ipa_data-v5.5.c
++++ b/drivers/net/ipa/data/ipa_data-v5.5.c
+@@ -86,8 +86,8 @@
+ 	},
+ 	[IPA_ENDPOINT_AP_LAN_RX] = {
+ 		.ee_id		= GSI_EE_AP,
+-		.channel_id	= 13,
+-		.endpoint_id	= 16,
++		.channel_id	= 14,
++		.endpoint_id	= 17,
+ 		.toward_ipa	= false,
+ 		.channel = {
+ 			.tre_count	= 256,
+@@ -135,7 +135,7 @@
+ 	[IPA_ENDPOINT_AP_MODEM_RX] = {
+ 		.ee_id		= GSI_EE_AP,
+ 		.channel_id	= 1,
+-		.endpoint_id	= 23,
++		.endpoint_id	= 24,
+ 		.toward_ipa	= false,
+ 		.channel = {
+ 			.tre_count	= 256,
+@@ -152,6 +152,7 @@
+ 					.buffer_size	= 8192,
+ 					.aggr_time_limit = 500,
+ 					.aggr_close_eof	= true,
++					.tx_instance	= 1,
+ 				},
+ 			},
+ 		},
+@@ -168,7 +169,7 @@
+ 	[IPA_ENDPOINT_MODEM_AP_RX] = {
+ 		.ee_id		= GSI_EE_MODEM,
+ 		.channel_id	= 7,
+-		.endpoint_id	= 21,
++		.endpoint_id	= 22,
+ 		.toward_ipa	= false,
+ 	},
+ 	[IPA_ENDPOINT_MODEM_DL_NLO_TX] = {
+@@ -399,18 +400,6 @@
+ 		.canary_count	= 0,
+ 	},
+ 	{
+-		.id		= IPA_MEM_AP_V4_FILTER,
+-		.offset		= 0x29b8,
+-		.size		= 0x0188,
+-		.canary_count	= 2,
+-	},
+-	{
+-		.id		= IPA_MEM_AP_V6_FILTER,
+-		.offset		= 0x2b40,
+-		.size		= 0x0228,
+-		.canary_count	= 0,
+-	},
+-	{
+ 		.id		= IPA_MEM_STATS_FILTER_ROUTE,
+ 		.offset		= 0x2cd0,
+ 		.size		= 0x0ba0,
+@@ -446,7 +435,7 @@
+ static const struct ipa_mem_data ipa_mem_data = {
+ 	.local_count	= ARRAY_SIZE(ipa_mem_local_data),
+ 	.local		= ipa_mem_local_data,
+-	.imem_addr	= 0x14688000,
++	.imem_addr	= 0x146a8000,
+ 	.imem_size	= 0x00002000,
+ 	.smem_size	= 0x0000b000,
+ };
+--- a/drivers/net/ipa/ipa.h
++++ b/drivers/net/ipa/ipa.h
+@@ -105,6 +105,8 @@
+ 
+ 	unsigned long smem_iova;
+ 	size_t smem_size;
++	phys_addr_t smem_phys;
++	size_t smem_raw_size;
+ 
+ 	dma_addr_t zero_addr;
+ 	void *zero_virt;
+--- a/drivers/net/ipa/ipa_endpoint.c
++++ b/drivers/net/ipa/ipa_endpoint.c
+@@ -1777,6 +1777,22 @@
+ 			ret, endpoint->channel_id, endpoint->endpoint_id);
+ }
+ 
++static void ipa_endpoint_init_prod_cfg(struct ipa_endpoint *endpoint)
++{
++	u32 endpoint_id = endpoint->endpoint_id;
++	struct ipa *ipa = endpoint->ipa;
++	const struct reg *reg;
++	u32 val;
++
++	if (ipa->version < IPA_VERSION_5_5 || endpoint->toward_ipa)
++		return;
++
++	reg = ipa_reg(ipa, ENDP_INIT_PROD_CFG);
++	val = reg_encode(reg, TX_INSTANCE, endpoint->config.rx.tx_instance);
++
++	iowrite32(val, ipa->reg_virt + reg_n_offset(reg, endpoint_id));
++}
++
+ static void ipa_endpoint_program(struct ipa_endpoint *endpoint)
+ {
+ 	if (endpoint->toward_ipa) {
+@@ -1809,6 +1825,7 @@
+ 	ipa_endpoint_init_rsrc_grp(endpoint);
+ 	ipa_endpoint_init_seq(endpoint);
+ 	ipa_endpoint_status(endpoint);
++	ipa_endpoint_init_prod_cfg(endpoint);
+ }
+ 
+ int ipa_endpoint_enable_one(struct ipa_endpoint *endpoint)
+--- a/drivers/net/ipa/ipa_endpoint.h
++++ b/drivers/net/ipa/ipa_endpoint.h
+@@ -93,6 +93,7 @@
+ 	bool aggr_hard_limit;
+ 	bool aggr_close_eof;
+ 	bool holb_drop;
++	u8 tx_instance;
+ };
+ 
+ /**
+--- a/drivers/net/ipa/ipa_main.c
++++ b/drivers/net/ipa/ipa_main.c
+@@ -317,7 +317,7 @@
+ 		val |= reg_encode(reg, GEN_QMB_0_MAX_READS_BEATS,
+ 				  data0->max_reads_beats);
+ 	if (data->qsb_count > 1) {
+-		val = reg_encode(reg, GEN_QMB_1_MAX_READS, data1->max_reads);
++		val |= reg_encode(reg, GEN_QMB_1_MAX_READS, data1->max_reads);
+ 		if (ipa->version >= IPA_VERSION_4_0)
+ 			val |= reg_encode(reg, GEN_QMB_1_MAX_READS_BEATS,
+ 					  data1->max_reads_beats);
+--- a/drivers/net/ipa/ipa_mem.c
++++ b/drivers/net/ipa/ipa_mem.c
+@@ -587,6 +587,8 @@
+ 
+ 	ipa->smem_iova = iova;
+ 	ipa->smem_size = size;
++	ipa->smem_phys = addr;
++	ipa->smem_raw_size = actual;
+ 
+ 	return 0;
+ }
+--- a/drivers/net/ipa/ipa_qmi.c
++++ b/drivers/net/ipa/ipa_qmi.c
+@@ -380,7 +380,9 @@
+ 			req.hw_stats_quota_base_addr =
+ 				ipa->mem_offset + mem->offset;
+ 			req.hw_stats_quota_size_valid = 1;
+-			req.hw_stats_quota_size = ipa->mem_offset + mem->size;
++			req.hw_stats_quota_size =
++				ipa->version >= IPA_VERSION_5_5 ?
++				mem->size : ipa->mem_offset + mem->size;
+ 		}
+ 
+ 		/* If the DROP stats region is defined, include it */
+@@ -390,7 +392,33 @@
+ 			req.hw_stats_drop_base_addr =
+ 				ipa->mem_offset + mem->offset;
+ 			req.hw_stats_drop_size_valid = 1;
+-			req.hw_stats_drop_size = ipa->mem_offset + mem->size;
++			req.hw_stats_drop_size =
++				ipa->version >= IPA_VERSION_5_5 ?
++				mem->size : ipa->mem_offset + mem->size;
++		}
++	}
++
++	/* IPA v5.5+ (SM8550) requires SMEM size & filter/periph stats TLVs */
++	if (ipa->version >= IPA_VERSION_5_5) {
++		mem = ipa_mem_find(ipa, IPA_MEM_STATS_FILTER_ROUTE);
++		if (mem && mem->size) {
++			req.hw_flt_stats_valid = 1;
++			req.hw_flt_stats.start_addr = mem->offset;
++			req.hw_flt_stats.size = 0x340;
++			req.hw_flt_stats.start_index = 0x80;
++			req.hw_flt_stats.end_index = 0xb3;
++		}
++
++		if (ipa->smem_raw_size) {
++			req.ipa_smem_info_valid = 1;
++			req.ipa_smem_info.start = 0;
++			req.ipa_smem_info.size = ipa->smem_raw_size;
++		}
++
++		if (ipa->smem_phys) {
++			req.periph_stats_smem_info_valid = 1;
++			req.periph_stats_smem_info.start = (u32)ipa->smem_phys;
++			req.periph_stats_smem_info.size = 0x800;
+ 		}
+ 	}
+ 
+--- a/drivers/net/ipa/ipa_qmi_msg.c
++++ b/drivers/net/ipa/ipa_qmi_msg.c
+@@ -250,6 +250,48 @@
+ 	},
+ };
+ 
++/* QMI message structure definition for struct ipa_filter_tbl_stats_info */
++const struct qmi_elem_info ipa_filter_tbl_stats_info_ei[] = {
++	{
++		.data_type	= QMI_UNSIGNED_4_BYTE,
++		.elem_len	= 1,
++		.elem_size	=
++			sizeof_field(struct ipa_filter_tbl_stats_info,
++				     start_addr),
++		.offset		= offsetof(struct ipa_filter_tbl_stats_info,
++					   start_addr),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_4_BYTE,
++		.elem_len	= 1,
++		.elem_size	=
++			sizeof_field(struct ipa_filter_tbl_stats_info, size),
++		.offset		= offsetof(struct ipa_filter_tbl_stats_info,
++					   size),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_1_BYTE,
++		.elem_len	= 1,
++		.elem_size	=
++			sizeof_field(struct ipa_filter_tbl_stats_info,
++				     start_index),
++		.offset		= offsetof(struct ipa_filter_tbl_stats_info,
++					   start_index),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_1_BYTE,
++		.elem_len	= 1,
++		.elem_size	=
++			sizeof_field(struct ipa_filter_tbl_stats_info,
++				     end_index),
++		.offset		= offsetof(struct ipa_filter_tbl_stats_info,
++					   end_index),
++	},
++	{
++		.data_type	= QMI_EOTI,
++	},
++};
++
+ /* QMI message structure definition for struct ipa_init_modem_driver_req */
+ const struct qmi_elem_info ipa_init_modem_driver_req_ei[] = {
+ 	{
+@@ -641,6 +683,69 @@
+ 					   hw_stats_drop_size),
+ 	},
+ 	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	=
++			sizeof_field(struct ipa_init_modem_driver_req,
++				     hw_flt_stats_valid),
++		.tlv_type	= 0x23,
++		.offset		= offsetof(struct ipa_init_modem_driver_req,
++					   hw_flt_stats_valid),
++	},
++	{
++		.data_type	= QMI_STRUCT,
++		.elem_len	= 1,
++		.elem_size	=
++			sizeof_field(struct ipa_init_modem_driver_req,
++				     hw_flt_stats),
++		.tlv_type	= 0x23,
++		.offset		= offsetof(struct ipa_init_modem_driver_req,
++					   hw_flt_stats),
++		.ei_array	= ipa_filter_tbl_stats_info_ei,
++	},
++	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	=
++			sizeof_field(struct ipa_init_modem_driver_req,
++				     ipa_smem_info_valid),
++		.tlv_type	= 0x24,
++		.offset		= offsetof(struct ipa_init_modem_driver_req,
++					   ipa_smem_info_valid),
++	},
++	{
++		.data_type	= QMI_STRUCT,
++		.elem_len	= 1,
++		.elem_size	=
++			sizeof_field(struct ipa_init_modem_driver_req,
++				     ipa_smem_info),
++		.tlv_type	= 0x24,
++		.offset		= offsetof(struct ipa_init_modem_driver_req,
++					   ipa_smem_info),
++		.ei_array	= ipa_mem_range_ei,
++	},
++	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	=
++			sizeof_field(struct ipa_init_modem_driver_req,
++				     periph_stats_smem_info_valid),
++		.tlv_type	= 0x25,
++		.offset		= offsetof(struct ipa_init_modem_driver_req,
++					   periph_stats_smem_info_valid),
++	},
++	{
++		.data_type	= QMI_STRUCT,
++		.elem_len	= 1,
++		.elem_size	=
++			sizeof_field(struct ipa_init_modem_driver_req,
++				     periph_stats_smem_info),
++		.tlv_type	= 0x25,
++		.offset		= offsetof(struct ipa_init_modem_driver_req,
++					   periph_stats_smem_info),
++		.ei_array	= ipa_mem_range_ei,
++	},
++	{
+ 		.data_type	= QMI_EOTI,
+ 	},
+ };
+--- a/drivers/net/ipa/ipa_qmi_msg.h
++++ b/drivers/net/ipa/ipa_qmi_msg.h
+@@ -27,7 +27,7 @@
+  */
+ #define IPA_QMI_INDICATION_REGISTER_REQ_SZ	20	/* -> server handle */
+ #define IPA_QMI_INDICATION_REGISTER_RSP_SZ	7	/* <- server handle */
+-#define IPA_QMI_INIT_DRIVER_REQ_SZ		162	/* client handle -> */
++#define IPA_QMI_INIT_DRIVER_REQ_SZ		197	/* client handle -> */
+ #define IPA_QMI_INIT_DRIVER_RSP_SZ		25	/* client handle <- */
+ #define IPA_QMI_INIT_COMPLETE_IND_SZ		7	/* <- server handle */
+ #define IPA_QMI_DRIVER_INIT_COMPLETE_REQ_SZ	4	/* -> server handle */
+@@ -119,6 +119,14 @@
+ 	u32 size;
+ };
+ 
++/* Filter/route hardware statistics information (IPA v5.5+, TLV 0x23) */
++struct ipa_filter_tbl_stats_info {
++	u32 start_addr;
++	u32 size;
++	u8 start_index;
++	u8 end_index;
++};
++
+ /* The message for the IPA_QMI_INIT_DRIVER request contains information
+  * from the AP that affects modem initialization.
+  */
+@@ -216,6 +224,14 @@
+ 	u32			hw_stats_drop_base_addr;
+ 	u8			hw_stats_drop_size_valid;
+ 	u32			hw_stats_drop_size;
++
++	/* Filter/route stats & SMEM region info (IPA v5.5+, TLVs 0x23-0x25) */
++	u8				hw_flt_stats_valid;
++	struct ipa_filter_tbl_stats_info hw_flt_stats;
++	u8				ipa_smem_info_valid;
++	struct ipa_mem_range		ipa_smem_info;
++	u8				periph_stats_smem_info_valid;
++	struct ipa_mem_range		periph_stats_smem_info;
+ };
+ 
+ /* The response to a IPA_QMI_INIT_DRIVER request begins with a standard
+@@ -256,6 +272,7 @@
+ extern const struct qmi_elem_info ipa_mem_bounds_ei[];
+ extern const struct qmi_elem_info ipa_mem_array_ei[];
+ extern const struct qmi_elem_info ipa_mem_range_ei[];
++extern const struct qmi_elem_info ipa_filter_tbl_stats_info_ei[];
+ extern const struct qmi_elem_info ipa_init_modem_driver_req_ei[];
+ extern const struct qmi_elem_info ipa_init_modem_driver_rsp_ei[];
+ 
+--- a/drivers/net/ipa/ipa_reg.c
++++ b/drivers/net/ipa/ipa_reg.c
+@@ -27,6 +27,9 @@
+ 	case ENDP_ROUTER_CACHE_CFG:
+ 		return version >= IPA_VERSION_5_0;
+ 
++	case ENDP_INIT_PROD_CFG:
++		return version >= IPA_VERSION_5_5;
++
+ 	case IPA_BCR:
+ 	case COUNTER_CFG:
+ 		return version < IPA_VERSION_4_5;
+--- a/drivers/net/ipa/ipa_reg.h
++++ b/drivers/net/ipa/ipa_reg.h
+@@ -96,6 +96,7 @@
+ 	ENDP_STATUS,
+ 	ENDP_FILTER_ROUTER_HSH_CFG,			/* Not IPA v4.2 */
+ 	ENDP_FILTER_CACHE_CFG,				/* IPA v5.0+ */
++	ENDP_INIT_PROD_CFG,				/* IPA v5.5+, RX only */
+ 	ENDP_ROUTER_CACHE_CFG,				/* IPA v5.0+ */
+ 	/* The IRQ registers that follow are only used for GSI_EE_AP */
+ 	IPA_IRQ_STTS,
+@@ -537,6 +538,11 @@
+ 	ROUTER_HASH_MSK_ALL,		/* Bitwise OR of the above 6 fields */
+ };
+ 
++/* ENDP_INIT_PROD_CFG register */
++enum ipa_reg_endp_init_prod_cfg_field_id {
++	TX_INSTANCE,
++};
++
+ /* ENDP_FILTER_CACHE_CFG and ENDP_ROUTER_CACHE_CFG registers */
+ enum ipa_reg_endp_cache_cfg_field_id {
+ 	CACHE_MSK_SRC_ID,
+--- a/drivers/net/ipa/reg/ipa_reg-v5.5.c
++++ b/drivers/net/ipa/reg/ipa_reg-v5.5.c
+@@ -465,6 +465,14 @@
+ REG_STRIDE_FIELDS(ENDP_FILTER_CACHE_CFG, endp_filter_cache_cfg,
+ 		  0x0000105c, 0x0080);
+ 
++static const u32 reg_endp_init_prod_cfg_fmask[] = {
++	[TX_INSTANCE]					= BIT(0),
++						/* Bits 1-31 reserved */
++};
++
++REG_STRIDE_FIELDS(ENDP_INIT_PROD_CFG, endp_init_prod_cfg,
++		  0x0000106c, 0x0080);
++
+ static const u32 reg_endp_router_cache_cfg_fmask[] = {
+ 	[CACHE_MSK_SRC_ID]				= BIT(0),
+ 	[CACHE_MSK_SRC_IP]				= BIT(1),
+@@ -477,7 +485,7 @@
+ };
+ 
+ REG_STRIDE_FIELDS(ENDP_ROUTER_CACHE_CFG, endp_router_cache_cfg,
+-		  0x00001060, 0x0080);
++		  0x00001070, 0x0080);
+ 
+ /* Valid bits defined by enum ipa_irq_id; only used for GSI_EE_AP */
+ REG(IPA_IRQ_STTS, ipa_irq_stts, 0x0000c008 + 0x1000 * GSI_EE_AP);
+@@ -549,6 +557,7 @@
+ 	[ENDP_INIT_SEQ]			= &reg_endp_init_seq,
+ 	[ENDP_STATUS]			= &reg_endp_status,
+ 	[ENDP_FILTER_CACHE_CFG]		= &reg_endp_filter_cache_cfg,
++	[ENDP_INIT_PROD_CFG]		= &reg_endp_init_prod_cfg,
+ 	[ENDP_ROUTER_CACHE_CFG]		= &reg_endp_router_cache_cfg,
+ 	[IPA_IRQ_STTS]			= &reg_ipa_irq_stts,
+ 	[IPA_IRQ_EN]			= &reg_ipa_irq_en,

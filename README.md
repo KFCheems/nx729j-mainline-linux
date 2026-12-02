@@ -5,9 +5,9 @@
 [![OS](https://img.shields.io/badge/OS-Debian%2013%20(Trixie)%20ARM64-purple)](#ai-agent-server--lightweight-desktop)
 [![License](https://img.shields.io/badge/License-GPL--2.0-green)](LICENSE)
 
-将 **努比亚红魔 8 Pro (`NX729J` / Qualcomm SM8550)** 改造为 **24/7 原生主线 Linux 6.18.66 裸机服务器 & 轻量 AI Agent 主机** 的完整工程方案，原生适配**内置涡轮散热风扇（PWM 调速 + 霍尔测速）**、**硬件旁路供电（充电分离）**、**WCN7850 Wi-Fi 7**、**UFS 4.0**、**Docker** 与 **AMOLED 防烧屏**。
+将 **努比亚红魔 8 Pro (`NX729J` / Qualcomm SM8550)** 改造为 **24/7 原生主线 Linux 6.18.66 裸机服务器 & 轻量 AI Agent 主机** 的完整工程方案，原生适配**5G SA / 4G SIM 蜂窝网络自动灾备（永不断网）**、**Adreno 740 GPU（OpenGL 4.6 / ES 3.2）**、**内置涡轮散热风扇（PWM 调速 + 霍尔测速）**、**硬件旁路供电（充电分离）+ 12% 低电自动保护**、**红魔 AW22127 风扇 RGB 灯效**、**WCN7850 Wi-Fi 7 & 蓝牙 5.3**、**Web 运维仪表盘 (`:8088`)**、**Tailscale**、**Docker** 与 **AMOLED 防烧屏**。
 
-Bare-metal **Mainline Linux 6.18.66** port and turnkey **Debian 13 (Trixie) ARM64 AI-Agent Server** stack for the **Nubia RedMagic 8 Pro (`NX729J`, Snapdragon 8 Gen 2 / SM8550)**, featuring native **hardware bypass charging (Charge Separation)**, **24,462 RPM built-in turbo cooling fan control + tachometer**, **WCN7850 Wi-Fi 7**, **UFS 4.0**, **Docker**, and an ultra-lightweight **X11/VNC/noVNC + Chromium CDP** desktop for autonomous AI agents.
+Bare-metal **Mainline Linux 6.18.66** port and turnkey **Debian 13 (Trixie) ARM64 AI-Agent Server** stack for the **Nubia RedMagic 8 Pro (`NX729J`, Snapdragon 8 Gen 2 / SM8550)**, featuring **live-verified 5G SA / 4G SIM cellular failover** (`remoteproc_mpss` + fixed **IPA v5.5** + `ModemManager`), **Adreno 740 GPU** (`msm` + Freedreno), **hardware bypass charging (Charge Separation) + 12% power-loss guard**, **24,462 RPM built-in turbo cooling fan**, **AW22127 RGB fan LEDs**, **WCN7850 Wi-Fi 7 & Bluetooth 5.3**, **Web Operations Dashboard (`:8088`)**, **Tailscale**, **Docker**, and **Playwright + native ARM64 Chromium** over an ultra-lightweight X11/VNC/noVNC desktop.
 
 ---
 
@@ -20,13 +20,16 @@ All items below are **live-verified on real `NX729J` hardware** (Slot B, ~19s co
 | **Boot Chain (Nubia ABL GKI v4)** | ✅ Working | 15.9 KiB bare-metal ARM64 DTB-swapper shim (`shim/`) + 16 KB no-op DTBO (`scripts/build_dtbo_noop.py`) — zero bootloader mods, zero GPT edits |
 | **CPU / RAM / IOMMU** | ✅ Working | 8-core Kryo (A510/A710/A715/X3), 8 GB LPDDR5X, ARM SMMUv2 (70 context banks), `pstore` ramoops |
 | **Built-in Turbo Cooling Fan** | ✅ Working | `pwm-fan` (25 kHz PWM) + GPIO174 hall tachometer: `0 RPM` / `14,150 RPM` (@160) / `18,816 RPM` (@128) / **`24,462 RPM`** (@255) |
-| **Hardware Bypass Charging (充电分离)** | ✅ Working | Reverse-engineered ADSP PMIC GLINK (`qcom_battmgr.c`): `inhibit-charge` (`FCC=0 mA`, `0 mA` battery draw, USB powers board+fan directly), `force-discharge` (`USB 0.0 mA`, controlled battery discharge), `auto` charge. Automated 45%–55% SoC daemon (`nx729j-serverd`) |
-| **WCN7850 Wi-Fi 7 (`ath12k_pci`)** | ✅ Working | PCIe `17cb:1107` via `CONFIG_PCI_PWRCTRL_PWRSEQ=y`, 2.4 GHz / 5 GHz scan & NetworkManager verified |
+| **Hardware Bypass Charging + Power-Loss Guard** | ✅ Working | Reverse-engineered ADSP PMIC GLINK (`qcom_battmgr.c`): `inhibit-charge` (`FCC=0 mA`, `0 mA` battery draw, USB powers board+fan directly), `force-discharge` (`USB 0.0 mA`), `auto` charge. `nx729j-serverd` maintains 45%–55% SoC and triggers safe `poweroff` on mains loss at `<= 12%` SoC |
+| **5G SA / 4G SIM Cellular Failover** | ✅ Working | `remoteproc_mpss` + `ipa` (with SM8550 **IPA v5.5** patch `0004`: fixed `EP 24 / CH 1`, `EP 17 / CH 14`, `EP 22`, `ENDP_INIT_PROD_CFG`, `ENDP_ROUTER_CACHE_CFG`, QMI v5.5 TLVs, QSB fix) + `rmtfs` + `tqftpserv` + `pd-mapper` + `ModemManager` + `nx-modem-nas-pref` (data-centric / PS-only) + `nx-netfailover` (Wi-Fi metric `100` -> SIM metric `400`). Live-verified >3h uninterrupted 5G SA (`5gnr`, `0%` packet loss, HTTPS `200 OK`) |
+| **Adreno 740 GPU (`msm` / Freedreno)** | ✅ Working | `FD740` hardware acceleration, OpenGL 4.6 / OpenGL ES 3.2, `/dev/dri/renderD128` verified live |
+| **WCN7850 Wi-Fi 7 & Bluetooth 5.3** | ✅ Working | Wi-Fi 7 (`ath12k_pci`, PCIe `17cb:1107` via `CONFIG_PCI_PWRCTRL_PWRSEQ=y`) + Bluetooth 5.3 (`hci_uart` / `btqca` + `nx-bt-init.service`, cold-boot `hci0 UP RUNNING`, `Powered: yes`) |
+| **RedMagic AW22127 Fan RGB LEDs** | ✅ Working | I2C `i2c-0` @ `0x6a` with GPIO14 reset-release hog in DTS; status-linked colors (`green`/`cyan`/`amber`/`red`/`off`) via `nx-rgb` & `nx729j-serverd` |
 | **UFS 4.0 Internal Storage** | ✅ Working | All 8 LUNs (`/dev/sda..sdh`), 212 GB `ext4` rootfs on `/dev/sda12` (`userdata`) or zero-touch 8 GB dual-boot on unused LUNs `sdg`+`sdh` |
 | **USB Gadget (ECM + ACM)** | ✅ Working | Failsafe USB Ethernet (`172.16.42.1/24`, ~36 MiB/s transfer) + CDC-ACM Serial (`/dev/ttyGS0`) |
 | **Hands-Free Fastboot Reboot** | ✅ Working | `CONFIG_NVMEM_REBOOT_MODE` + PM8550 SDAM + `nx-reboot-bl` (`reboot(RESTART2, "bootloader")`, 3s to fastboot without touching buttons) |
 | **AMOLED Burn-In Protection** | ✅ Working | `simple-framebuffer@b8000000` (`1116x2480x32`); `nx-oled-blank.service` clears `/dev/fb0` to pure `#000000` after boot (0 mW OLED pixel power) |
-| **Docker & Virtualization** | ✅ Working | Docker `26.1.5` (`overlay2` + `cgroup v2` + `nftables` + `bridge`), `docker-compose`, `docker-buildx`, WireGuard, FUSE, 4 GB `zstd` ZRAM |
+| **Web Ops Dashboard, Tailscale & Docker** | ✅ Working | Real-time Web UI on `:8088` (`nx-dashboard.service`, `/api/status`), `tailscaled`, Docker `26.1.5` (`overlay2` + `cgroup v2` + `nftables`), 4 GB `zstd` ZRAM, Playwright + ARM64 Chromium headless verified live over 5G |
 
 ---
 
@@ -120,18 +123,18 @@ Optimized for **8 GB RAM** (~504 MiB total idle memory including desktop, leavin
 
 - **Virtual X11 Desktop**: `Xtigervnc :1` (`1280×720`, port `5901`) + **Openbox** + **tint2** + **noVNC** web UI (`http://<ip>:6080/vnc.html`)
 - **Full AI GUI Automation**: `DISPLAY=:1` pre-exported globally; `xdotool`, `wmctrl`, `scrot`, `xclip`, `at-spi2` accessibility bus, CJK fonts (`fonts-noto-cjk`)
-- **Native ARM64 Chromium (No Snap bloat)**: Ready for Playwright / Puppeteer / browser-use via CDP:
-  ```bash
-  chromium --no-sandbox --remote-debugging-port=9222 --disable-dev-shm-usage
-  ```
-- **Hardware Telemetry JSON**: `/run/nx729j-serverd.json` updated every 5s for monitoring dashboards or AI tools.
+- **Native ARM64 Chromium + Playwright (`/opt/ai-venv`)**: Ready for Playwright / Puppeteer / browser-use via CDP or headless automation (`nx-chrome`), live-verified over 5G SA.
+- **Web Operations Dashboard (`http://<ip>:8088`)**: Live telemetry UI & `/api/status` JSON combining `/run/nx729j-serverd.json` (thermals, battery bypass, fan RPM, RGB state) and `/run/nx729j-net.json` (Wi-Fi/5G failover, signal, carrier, Tailscale).
 
 ### Built-In Server CLI (`nx-*`)
 ```bash
-nx-status                           # Full system, memory/ZRAM, temp, fan RPM, bypass & services dashboard
+nx-status                           # Full system, memory/ZRAM, temp, fan RPM, bypass, 5G/Wi-Fi, GPU/BT & services
+nx-net [status|failover]            # Wi-Fi (metric 100) + 5G/4G SIM (metric 400) failover status & diagnostics
 nx-fan [status|auto|off|max|0..255] # Turbo cooling fan control (auto thermal curve by default)
-nx-bypass [status|auto|on|discharge|off] # Hardware bypass charging (45%-55% auto daemon by default)
+nx-bypass [status|auto|on|discharge|off] # Hardware bypass charging (45%-55% auto daemon + 12% power-loss guard)
+nx-rgb [status|auto|green|cyan|amber|red|off] # AW22127 turbo fan RGB LED control
 nx-wifi [status|scan|connect SSID PASS]  # WCN7850 Wi-Fi 7 helper (NetworkManager)
+nx-chrome                           # Launch headless/CDP ARM64 Chromium for AI browser agents
 nx-oled [off|on]                    # AMOLED pure-black burn-in protection
 sudo nx-reboot-bl                   # Hands-free reboot directly into fastboot
 ```

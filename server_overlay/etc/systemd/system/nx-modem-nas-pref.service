@@ -1,0 +1,12 @@
+[Unit]
+Description=Force modem data-centric / PS-only (keeps 5G SA attached without IMS)
+After=nx-modem-start.service qrtr-ns.service
+Wants=nx-modem-start.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 /usr/local/sbin/nx-modem-nas-pref
+
+[Install]
+WantedBy=multi-user.target
