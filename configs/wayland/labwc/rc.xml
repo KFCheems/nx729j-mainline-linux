@@ -36,4 +36,10 @@
       </mousebind>
     </context>
   </mouse>
+  <libinput>
+    <device>
+      <accelProfile>flat</accelProfile>
+      <pointerSpeed>0.0</pointerSpeed>
+    </device>
+  </libinput>
 </labwc_config>

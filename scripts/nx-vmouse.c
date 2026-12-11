@@ -26,11 +26,9 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Tuning parameters */
+/* Tuning parameters (pure 1:1 linear, zero mouse acceleration) */
 #define SUBPIXEL_DIV     16.0
-#define BASE_SENSITIVITY 0.72
-#define ACCEL_GAIN       0.035
-#define MAX_GAIN         2.6
+#define LINEAR_GAIN      1.0
 #define MOVE_THRESH_PX   11.0
 #define TAP_MAX_TIME     0.26
 #define DOUBLE_TAP_WIN   0.25
@@ -800,11 +798,8 @@ int main(void) {
 
                 if (state == ST_ONE_MOVE || state == ST_TAP_DRAG_HOLD ||
                     state == ST_LONG_DRAG || state == ST_THREE_DRAG) {
-                    double speed = hypot(dx, dy);
-                    double gain = BASE_SENSITIVITY + speed * ACCEL_GAIN;
-                    if (gain > MAX_GAIN) gain = MAX_GAIN;
-                    acc_x += dx * gain;
-                    acc_y += dy * gain;
+                    acc_x += dx * LINEAR_GAIN;
+                    acc_y += dy * LINEAR_GAIN;
                     int mx = (int)acc_x;
                     int my = (int)acc_y;
                     if (mx || my) {
