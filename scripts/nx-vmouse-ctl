@@ -21,7 +21,7 @@ case "${1:-status}" in
     fi
     ;;
   orient)
-    echo "${2:-270}" > /etc/nx-vmouse.orient
+    echo "${2:-90}" > /etc/nx-vmouse.orient
     systemctl restart nx-vmouse.service
     echo "VMOUSE_ORIENT=${2:-270}"
     ;;

@@ -94,7 +94,7 @@ def read_orientation():
             return val
     except Exception:
         pass
-    return 270
+    return 90
 
 
 def find_input_device(substr):
