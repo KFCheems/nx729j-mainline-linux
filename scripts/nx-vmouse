@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-nx-vmouse: Precision Virtual Trackpad / Mouse Daemon for RedMagic 8 Pro (NX729J)
-Grabs Goodix GT9916 multi-touch (EVIOCGRAB) and emits a uinput relative mouse with
-zero-latency AW86927 linear haptic confirmation:
+nx-vmouse: Precision Virtual Trackpad + Dual Capacitive Shoulder Triggers Daemon
+for RedMagic 8 Pro (NX729J)
+
+Touchscreen (Goodix GT9916 via EVIOCGRAB -> uinput relative mouse):
   - 1-finger short tap            -> Left Click (double-tap = Double Click)
   - 1-finger slide                -> Relative cursor move (with acceleration)
   - 1-finger tap + hold/drag      -> Left-Button Hold & Drag (Gesture 1)
@@ -10,9 +11,18 @@ zero-latency AW86927 linear haptic confirmation:
   - 2-finger short tap            -> Right Click + haptic tick
   - 2-finger slide                -> Mouse Wheel Scroll (vertical + horizontal)
   - 3-finger slide                -> Left-Button Hold & Drag + haptic click (Gesture 2)
+
+Dual 520Hz Capacitive Shoulder Triggers (Awinic AW96205 SAR):
+  - Left Shoulder Trigger  (880000.i2c @ 0x12) -> Physical Mouse Left Button (click & hold-to-drag)
+                                                  + Left AW86927 LRA micro-switch click
+  - Right Shoulder Trigger (98c000.i2c @ 0x13) -> Physical Mouse Right Button (click & hold)
+                                                  + Right AW86927 LRA micro-switch click
+  - Automatically enters AW96205 Deep Sleep when nx-vmouse stops (Silent Server Mode).
 """
+import ctypes
 import fcntl
 import glob
+import json
 import math
 import os
 import select
@@ -46,18 +56,36 @@ ABS_MT_POSITION_X  = 0x35
 ABS_MT_POSITION_Y  = 0x36
 
 # ioctl numbers (aarch64)
-EVIOCGRAB    = 0x40044590
-EVIOCSFF     = 0x40304580
-EVIOCRMFF    = 0x40044581
-FF_RUMBLE    = 0x50
+EVIOCGRAB     = 0x40044590
+EVIOCSFF      = 0x40304580
+EVIOCRMFF     = 0x40044581
+FF_RUMBLE     = 0x50
 
-UI_SET_EVBIT  = 0x40045564
-UI_SET_KEYBIT = 0x40045565
-UI_SET_RELBIT = 0x40045566
-UI_DEV_SETUP  = 0x405c5503
-UI_DEV_CREATE = 0x5501
+UI_SET_EVBIT   = 0x40045564
+UI_SET_KEYBIT  = 0x40045565
+UI_SET_RELBIT  = 0x40045566
+UI_DEV_SETUP   = 0x405c5503
+UI_DEV_CREATE  = 0x5501
 UI_DEV_DESTROY = 0x5502
-BUS_VIRTUAL   = 0x06
+BUS_VIRTUAL    = 0x06
+
+# I2C ioctl constants
+I2C_RDWR = 0x0707
+I2C_M_RD = 0x0001
+
+# AW96205 registers
+AW_REG_SCANCTRL0 = 0x1a00
+AW_REG_STAT0     = 0x1a18
+AW_REG_DIFF_CH0  = 0x1a84
+AW_REG_CMD       = 0x4408
+AW_REG_IRQSRC    = 0x4410
+AW_REG_IRQEN     = 0x4414
+AW_REG_CHIPID    = 0xff00
+AW_REG_WST       = 0xff10
+
+AW_MODE_ACTIVE    = 1
+AW_MODE_SLEEP     = 2
+AW_MODE_DEEPSLEEP = 3
 
 # Event struct on 64-bit Linux: struct input_event { timeval(16B), u16 type, u16 code, s32 value }
 EVENT_FMT = "<qqHHi"
@@ -74,8 +102,27 @@ DOUBLE_TAP_WIN   = 0.25     # Window after 1st tap for Tap-and-Drag
 LONG_PRESS_TIME  = 0.35     # Hold-still duration for Long-Press-to-Drag
 SCROLL_STEP_PX   = 32.0     # Pixels per wheel detent
 ORIENTATION_FILE = "/etc/nx-vmouse.orient"
+TRIGGER_CFG_FILE = "/etc/nx-triggers.conf"
+TRIGGER_FW_DIR   = "/lib/firmware/aw9620x"
+TRIGGER_POLL_SEC = 0.008    # 125 Hz (<8ms latency, <0.5% CPU)
 
 RUNNING = True
+
+
+class i2c_msg(ctypes.Structure):
+    _fields_ = [
+        ("addr", ctypes.c_uint16),
+        ("flags", ctypes.c_uint16),
+        ("len", ctypes.c_uint16),
+        ("buf", ctypes.POINTER(ctypes.c_uint8)),
+    ]
+
+
+class i2c_rdwr_ioctl_data(ctypes.Structure):
+    _fields_ = [
+        ("msgs", ctypes.POINTER(i2c_msg)),
+        ("nmsgs", ctypes.c_uint32),
+    ]
 
 
 def log(msg):
@@ -97,6 +144,17 @@ def read_orientation():
     return 90
 
 
+def read_trigger_cfg():
+    cfg = {"enabled": True, "swap": False, "haptic": True, "stage": "any"}
+    try:
+        data = json.load(open(TRIGGER_CFG_FILE, encoding="utf-8"))
+        if isinstance(data, dict):
+            cfg.update(data)
+    except Exception:
+        pass
+    return cfg
+
+
 def find_input_device(substr):
     for ev in sorted(glob.glob("/dev/input/event*")):
         base = os.path.basename(ev)
@@ -110,38 +168,70 @@ def find_input_device(substr):
 
 
 class HapticFeedback:
+    """Stereo Dual-LRA AW86927 feedback with independent left/right motor locks."""
+
     def __init__(self):
-        self.ev = find_input_device("aw86927")
-        self.lock = threading.Lock()
+        self.motors = {}
+        self.locks = {}
+        for ev in sorted(glob.glob("/dev/input/event*")):
+            base = os.path.basename(ev)
+            sys_dev = f"/sys/class/input/{base}/device"
+            name_p = f"{sys_dev}/name"
+            try:
+                if "aw86927" not in open(name_p).read().lower():
+                    continue
+                real = os.path.realpath(sys_dev)
+                if "994000.i2c" in real:
+                    self.motors["left"] = ev
+                    self.locks["left"] = threading.Lock()
+                elif "990000.i2c" in real:
+                    self.motors["right"] = ev
+                    self.locks["right"] = threading.Lock()
+            except Exception:
+                pass
 
-    def tick(self, duration_ms=18, strength=65):
-        if not self.ev:
+    def tick(self, duration_ms=18, strength=65, side="any"):
+        if not self.motors:
             return
-        threading.Thread(target=self._pulse, args=(duration_ms, strength), daemon=True).start()
+        if side in self.motors:
+            targets = [side]
+        elif side == "both":
+            targets = list(self.motors.keys())
+        else:
+            targets = [next(iter(self.motors.keys()))]
+        for s in targets:
+            threading.Thread(
+                target=self._pulse, args=(s, duration_ms, strength), daemon=True
+            ).start()
 
-    def _pulse(self, duration_ms, strength):
-        if not self.lock.acquire(blocking=False):
+    def _pulse(self, side, duration_ms, strength):
+        lock = self.locks.get(side)
+        ev = self.motors.get(side)
+        if not lock or not ev or not lock.acquire(blocking=False):
             return
         try:
             mag = max(0, min(0xFFFF, int(strength * 0xFFFF / 100)))
-            fd = os.open(self.ev, os.O_RDWR)
+            fd = os.open(ev, os.O_RDWR)
             try:
-                buf = bytearray(struct.pack("<HhHHHHH2xHH28x", FF_RUMBLE, -1, 0, 0, 0, duration_ms, 0, mag, mag))
+                buf = bytearray(
+                    struct.pack("<HhHHHHH2xHH28x", FF_RUMBLE, -1, 0, 0, 0, duration_ms, 0, mag, mag)
+                )
                 fcntl.ioctl(fd, EVIOCSFF, buf)
                 eff_id = struct.unpack_from("<h", buf, 2)[0]
                 os.write(fd, struct.pack(EVENT_FMT, 0, 0, EV_FF, eff_id, 1))
-                time.sleep(duration_ms / 1000.0 + 0.02)
+                time.sleep(duration_ms / 1000.0 + 0.015)
                 fcntl.ioctl(fd, EVIOCRMFF, eff_id)
             finally:
                 os.close(fd)
         except Exception:
             pass
         finally:
-            self.lock.release()
+            lock.release()
 
 
 class VirtualMouse:
     def __init__(self):
+        self.lock = threading.Lock()
         self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
         fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
         fcntl.ioctl(self.fd, UI_SET_KEYBIT, BTN_LEFT)
@@ -153,54 +243,236 @@ class VirtualMouse:
         fcntl.ioctl(self.fd, UI_SET_RELBIT, REL_WHEEL)
         fcntl.ioctl(self.fd, UI_SET_RELBIT, REL_HWHEEL)
 
-        # struct uinput_setup { struct input_id id (8B); char name[80]; __u32 ff_effects_max; } = 92 bytes
         name = b"NX729J Virtual Trackpad"
         setup = struct.pack("<HHHH80sI", BUS_VIRTUAL, 0x1234, 0x5678, 1, name, 0)
         fcntl.ioctl(self.fd, UI_DEV_SETUP, setup)
         fcntl.ioctl(self.fd, UI_DEV_CREATE)
-        self.left_down = False
+        self.touch_left_down = False
+        self.trig_left_down = False
+        self.left_emitted = False
+        self.right_emitted = False
 
-    def _emit(self, etype, code, val):
+    def _emit_unlocked(self, etype, code, val):
         os.write(self.fd, struct.pack(EVENT_FMT, 0, 0, etype, code, int(val)))
 
-    def sync(self):
-        self._emit(EV_SYN, SYN_REPORT, 0)
+    def _sync_unlocked(self):
+        self._emit_unlocked(EV_SYN, SYN_REPORT, 0)
+
+    def _update_left_unlocked(self):
+        want = self.touch_left_down or self.trig_left_down
+        if want != self.left_emitted:
+            self.left_emitted = want
+            self._emit_unlocked(EV_KEY, BTN_LEFT, 1 if want else 0)
+            self._sync_unlocked()
 
     def move(self, dx, dy):
         if dx or dy:
-            if dx:
-                self._emit(EV_REL, REL_X, dx)
-            if dy:
-                self._emit(EV_REL, REL_Y, dy)
-            self.sync()
+            with self.lock:
+                if dx:
+                    self._emit_unlocked(EV_REL, REL_X, dx)
+                if dy:
+                    self._emit_unlocked(EV_REL, REL_Y, dy)
+                self._sync_unlocked()
 
     def scroll(self, dy_steps, dx_steps=0):
         if dy_steps or dx_steps:
-            if dy_steps:
-                self._emit(EV_REL, REL_WHEEL, dy_steps)
-            if dx_steps:
-                self._emit(EV_REL, REL_HWHEEL, dx_steps)
-            self.sync()
+            with self.lock:
+                if dy_steps:
+                    self._emit_unlocked(EV_REL, REL_WHEEL, dy_steps)
+                if dx_steps:
+                    self._emit_unlocked(EV_REL, REL_HWHEEL, dx_steps)
+                self._sync_unlocked()
 
     def set_left(self, down):
-        if down != self.left_down:
-            self.left_down = down
-            self._emit(EV_KEY, BTN_LEFT, 1 if down else 0)
-            self.sync()
+        with self.lock:
+            self.touch_left_down = bool(down)
+            self._update_left_unlocked()
+
+    def set_trig_left(self, down):
+        with self.lock:
+            self.trig_left_down = bool(down)
+            self._update_left_unlocked()
+
+    def set_trig_right(self, down):
+        down = bool(down)
+        with self.lock:
+            if down != self.right_emitted:
+                self.right_emitted = down
+                self._emit_unlocked(EV_KEY, BTN_RIGHT, 1 if down else 0)
+                self._sync_unlocked()
 
     def click(self, btn):
-        self._emit(EV_KEY, btn, 1)
-        self.sync()
-        self._emit(EV_KEY, btn, 0)
-        self.sync()
+        with self.lock:
+            self._emit_unlocked(EV_KEY, btn, 1)
+            self._sync_unlocked()
+            self._emit_unlocked(EV_KEY, btn, 0)
+            self._sync_unlocked()
 
     def close(self):
         try:
-            self.set_left(False)
-            fcntl.ioctl(self.fd, UI_DEV_DESTROY)
-            os.close(self.fd)
+            with self.lock:
+                self.touch_left_down = False
+                self.trig_left_down = False
+                self._update_left_unlocked()
+                if self.right_emitted:
+                    self.right_emitted = False
+                    self._emit_unlocked(EV_KEY, BTN_RIGHT, 0)
+                    self._sync_unlocked()
+                fcntl.ioctl(self.fd, UI_DEV_DESTROY)
+                os.close(self.fd)
         except Exception:
             pass
+
+
+class ShoulderTriggers:
+    """Drives dual Awinic AW96205 capacitive shoulder triggers as physical L/R mouse buttons."""
+
+    def __init__(self, vm, haptic, cfg):
+        self.vm = vm
+        self.haptic = haptic
+        self.cfg = cfg
+        self.chips = {}
+        self.thread = None
+        self.stop_evt = threading.Event()
+
+    @staticmethod
+    def _rd32(fd, addr, reg):
+        w = (ctypes.c_uint8 * 2)((reg >> 8) & 0xff, reg & 0xff)
+        r = (ctypes.c_uint8 * 4)()
+        msgs = (i2c_msg * 2)(i2c_msg(addr, 0, 2, w), i2c_msg(addr, I2C_M_RD, 4, r))
+        fcntl.ioctl(fd, I2C_RDWR, i2c_rdwr_ioctl_data(msgs, 2))
+        return struct.unpack(">I", bytes(r))[0]
+
+    @staticmethod
+    def _wr32(fd, addr, reg, val):
+        b = struct.pack(">HI", reg, val & 0xffffffff)
+        w = (ctypes.c_uint8 * 6)(*b)
+        msg = i2c_msg(addr, 0, 6, w)
+        fcntl.ioctl(fd, I2C_RDWR, i2c_rdwr_ioctl_data(ctypes.pointer(msg), 1))
+
+    def _discover(self):
+        found = {}
+        for p in sorted(glob.glob("/sys/bus/i2c/devices/i2c-*")):
+            bus = int(os.path.basename(p).split("-")[1])
+            dev = os.path.realpath(p + "/device")
+            if "880000.i2c" in dev:
+                found["left"] = {
+                    "bus": bus,
+                    "addr": 0x12,
+                    "reg_bin": os.path.join(TRIGGER_FW_DIR, "aw9620x_reg_1.bin"),
+                }
+            elif "98c000.i2c" in dev:
+                found["right"] = {
+                    "bus": bus,
+                    "addr": 0x13,
+                    "reg_bin": os.path.join(TRIGGER_FW_DIR, "aw9620x_reg_0.bin"),
+                }
+        return found
+
+    def _init_chip(self, side, info):
+        fd = os.open(f"/dev/i2c-{info['bus']}", os.O_RDWR)
+        addr = info["addr"]
+        try:
+            try:
+                self._wr32(fd, addr, AW_REG_WST, 1)
+            except OSError:
+                pass
+            time.sleep(0.01)
+
+            chip_id = self._rd32(fd, addr, AW_REG_CHIPID)
+            if chip_id != 0x20226205:
+                log(f"triggers: {side} unexpected chip_id=0x{chip_id:08x}")
+
+            irqen = 0x06
+            reg_bin = info["reg_bin"]
+            if os.path.exists(reg_bin):
+                data = open(reg_bin, "rb").read()
+                cnt = struct.unpack_from("<I", data, 0x3c)[0]
+                for i in range(cnt):
+                    reg, val = struct.unpack_from("<HI", data, 64 + i * 6)
+                    if reg == AW_REG_IRQEN:
+                        irqen = val
+                        continue
+                    self._wr32(fd, addr, reg, val)
+
+            self._wr32(fd, addr, AW_REG_CMD, AW_MODE_ACTIVE)
+            self._wr32(fd, addr, AW_REG_IRQEN, irqen)
+            scan = self._rd32(fd, addr, AW_REG_SCANCTRL0)
+            self._wr32(fd, addr, AW_REG_SCANCTRL0, scan | 0xff00)
+            time.sleep(0.12)
+            self._rd32(fd, addr, AW_REG_IRQSRC)
+            info["fd"] = fd
+            info["pressed"] = False
+            return True
+        except Exception as e:
+            log(f"triggers: failed to init {side} (i2c-{info['bus']} @ 0x{addr:02x}): {e}")
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+            return False
+
+    def start(self):
+        if not self.cfg.get("enabled", True):
+            log("triggers: disabled by /etc/nx-triggers.conf")
+            return
+        discovered = self._discover()
+        for side, info in discovered.items():
+            if self._init_chip(side, info):
+                self.chips[side] = info
+        if not self.chips:
+            log("triggers: no AW96205 chips initialized")
+            return
+        log(
+            f"triggers: AW96205 active ({', '.join(self.chips.keys())}) "
+            f"swap={self.cfg.get('swap')} stage={self.cfg.get('stage')} haptic={self.cfg.get('haptic')}"
+        )
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def _apply_button(self, side, down):
+        swap = bool(self.cfg.get("swap", False))
+        is_left_btn = (side == "left") if not swap else (side == "right")
+        if is_left_btn:
+            self.vm.set_trig_left(down)
+        else:
+            self.vm.set_trig_right(down)
+        if self.cfg.get("haptic", True):
+            if down:
+                self.haptic.tick(duration_ms=16, strength=75, side=side)
+            else:
+                self.haptic.tick(duration_ms=9, strength=38, side=side)
+
+    def _loop(self):
+        mask = 0x0100 if self.cfg.get("stage") == "firm" else 0x0101
+        while not self.stop_evt.is_set() and RUNNING:
+            for side, info in self.chips.items():
+                try:
+                    stat0 = self._rd32(info["fd"], info["addr"], AW_REG_STAT0)
+                    pressed = bool(stat0 & mask)
+                    if pressed != info["pressed"]:
+                        info["pressed"] = pressed
+                        self._apply_button(side, pressed)
+                except OSError:
+                    pass
+            time.sleep(TRIGGER_POLL_SEC)
+
+    def stop(self):
+        self.stop_evt.set()
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=0.5)
+        for side, info in self.chips.items():
+            fd = info.get("fd")
+            if fd is not None:
+                try:
+                    self._wr32(fd, info["addr"], AW_REG_CMD, AW_MODE_DEEPSLEEP)
+                except Exception:
+                    pass
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+        self.chips.clear()
 
 
 def rotate_delta(dx_raw, dy_raw, orient):
@@ -225,25 +497,28 @@ def main():
         sys.exit(1)
 
     orient = read_orientation()
+    trig_cfg = read_trigger_cfg()
     haptic = HapticFeedback()
     vm = VirtualMouse()
+    triggers = ShoulderTriggers(vm, haptic, trig_cfg)
+    triggers.start()
+
     ts_fd = os.open(ts_dev, os.O_RDONLY | os.O_NONBLOCK)
     fcntl.ioctl(ts_fd, EVIOCGRAB, 1)
-    log(f"nx-vmouse started: grabbed {ts_dev} -> uinput virtual trackpad (orient={orient})")
+    log(
+        f"nx-vmouse started: grabbed {ts_dev} -> uinput virtual trackpad "
+        f"(orient={orient}, motors={list(haptic.motors.keys())})"
+    )
 
-    # Multi-touch slot tracking: slot -> {id, x, y, start_x, start_y, prev_x, prev_y}
     cur_slot = 0
     slots = {}
 
-    # Gesture state
-    # States: IDLE, ONE_MAYBE_TAP, ONE_MOVE, TAP_DRAG_HOLD, LONG_DRAG, TWO_MAYBE_TAP, TWO_SCROLL, THREE_DRAG
     state = "IDLE"
     gesture_start_t = 0.0
     max_fingers = 0
     last_single_tap_t = 0.0
     tap_drag_moved = False
 
-    # Subpixel accumulators
     acc_x = 0.0
     acc_y = 0.0
     scroll_acc_y = 0.0
@@ -262,7 +537,6 @@ def main():
 
     try:
         while RUNNING:
-            # Compute select timeout for 350ms Long-Press-to-Drag
             timeout = 0.5
             if state == "ONE_MAYBE_TAP":
                 rem = LONG_PRESS_TIME - (time.monotonic() - gesture_start_t)
@@ -271,15 +545,13 @@ def main():
             rlist, _, _ = select.select([ts_fd], [], [], timeout)
             now = time.monotonic()
 
-            # Check Long-Press-to-Drag timer firing while finger is still
             if not rlist:
                 if state == "ONE_MAYBE_TAP" and (now - gesture_start_t) >= LONG_PRESS_TIME:
                     state = "LONG_DRAG"
                     vm.set_left(True)
-                    haptic.tick(22, 75)
+                    haptic.tick(22, 75, side="left")
                 continue
 
-            # Drain all pending input events
             try:
                 data = os.read(ts_fd, EVENT_SIZE * 128)
             except BlockingIOError:
@@ -309,7 +581,6 @@ def main():
                     cnt = len(act)
 
                     if cnt == 0:
-                        # All fingers lifted -> finalize gesture
                         dur = now - gesture_start_t
                         if state == "ONE_MAYBE_TAP" and max_fingers == 1 and dur <= TAP_MAX_TIME:
                             vm.click(BTN_LEFT)
@@ -317,20 +588,18 @@ def main():
                         elif state == "TAP_DRAG_HOLD":
                             vm.set_left(False)
                             if not tap_drag_moved and dur <= 0.22:
-                                # Quick 2nd tap -> natural double-click already completed by set_left(True->False)!
                                 last_single_tap_t = 0.0
                         elif state in ("LONG_DRAG", "THREE_DRAG"):
                             vm.set_left(False)
                         elif state == "TWO_MAYBE_TAP" and max_fingers == 2 and dur <= 0.30:
                             vm.click(BTN_RIGHT)
-                            haptic.tick(16, 60)
+                            haptic.tick(16, 60, side="right")
 
                         state = "IDLE"
                         max_fingers = 0
                         acc_x = acc_y = scroll_acc_x = scroll_acc_y = 0.0
                         continue
 
-                    # At least 1 finger down
                     cx, cy = centroid(act)
 
                     if state == "IDLE":
@@ -342,21 +611,19 @@ def main():
                         if cnt >= 3:
                             state = "THREE_DRAG"
                             vm.set_left(True)
-                            haptic.tick(18, 70)
+                            haptic.tick(18, 70, side="left")
                         elif cnt == 2:
                             state = "TWO_MAYBE_TAP"
                         else:
-                            # Check Gesture 1: Tap-and-Drag (2nd touch within DOUBLE_TAP_WIN of 1st tap)
                             if (now - last_single_tap_t) <= DOUBLE_TAP_WIN:
                                 state = "TAP_DRAG_HOLD"
                                 tap_drag_moved = False
                                 vm.set_left(True)
-                                haptic.tick(16, 65)
+                                haptic.tick(16, 65, side="left")
                             else:
                                 state = "ONE_MAYBE_TAP"
                         continue
 
-                    # Finger count increased mid-gesture
                     if cnt > max_fingers:
                         max_fingers = cnt
                         prev_cx, prev_cy = cx, cy
@@ -364,13 +631,12 @@ def main():
                         if cnt >= 3 and state not in ("THREE_DRAG",):
                             state = "THREE_DRAG"
                             vm.set_left(True)
-                            haptic.tick(18, 70)
+                            haptic.tick(18, 70, side="left")
                         elif cnt == 2 and state in ("ONE_MAYBE_TAP", "ONE_MOVE"):
                             state = "TWO_MAYBE_TAP"
                             scroll_acc_x = scroll_acc_y = 0.0
                         continue
 
-                    # If fingers decreased while in multi-finger mode, re-anchor centroid to prevent jump
                     if any(s.pop("fresh", False) for s in act):
                         prev_cx, prev_cy = cx, cy
                         continue
@@ -379,7 +645,6 @@ def main():
                     dy_raw = cy - prev_cy
                     prev_cx, prev_cy = cx, cy
 
-                    # Guard against sudden huge jump when 1 finger lifts from 2- or 3-finger touch
                     if abs(dx_raw) > 2500 or abs(dy_raw) > 2500:
                         continue
 
@@ -415,16 +680,16 @@ def main():
                         if sy or sx:
                             scroll_acc_y -= sy * SCROLL_STEP_PX
                             scroll_acc_x -= sx * SCROLL_STEP_PX
-                            # Natural scroll: dragging fingers up scrolls content down (wheel -1)
                             vm.scroll(sy, -sx)
     finally:
+        triggers.stop()
         try:
             fcntl.ioctl(ts_fd, EVIOCGRAB, 0)
             os.close(ts_fd)
         except Exception:
             pass
         vm.close()
-        log("nx-vmouse stopped cleanly")
+        log("nx-vmouse stopped cleanly (AW96205 in deep sleep)")
 
 
 if __name__ == "__main__":

@@ -1,46 +1,154 @@
 #!/usr/bin/env python3
-"""RedMagic 8 Pro (NX729J) Dual Capacitive Shoulder Triggers (AW9620x SAR) probe/status."""
-import ctypes, fcntl, glob, json, os, sys
+"""RedMagic 8 Pro (NX729J) Dual Capacitive Shoulder Triggers (AW96205 SAR) CLI."""
+import ctypes, fcntl, glob, json, os, struct, subprocess, sys, time
 
 I2C_RDWR = 0x0707
 I2C_M_RD = 0x0001
+CFG_FILE = "/etc/nx-triggers.conf"
+
+REG_SCANCTRL0 = 0x1a00
+REG_STAT0     = 0x1a18
+REG_BASE_CH0  = 0x1a80
+REG_DIFF_CH0  = 0x1a84
+REG_CHIPID    = 0xff00
+
 
 class i2c_msg(ctypes.Structure):
     _fields_ = [("addr", ctypes.c_uint16), ("flags", ctypes.c_uint16),
                 ("len", ctypes.c_uint16), ("buf", ctypes.POINTER(ctypes.c_uint8))]
 
+
 class i2c_rdwr_ioctl_data(ctypes.Structure):
     _fields_ = [("msgs", ctypes.POINTER(i2c_msg)), ("nmsgs", ctypes.c_uint32)]
 
-def read_reg16(fd, addr, reg16, nbytes=4):
-    wbuf = (ctypes.c_uint8 * 2)((reg16 >> 8) & 0xff, reg16 & 0xff)
-    rbuf = (ctypes.c_uint8 * nbytes)()
-    msgs = (i2c_msg * 2)(
-        i2c_msg(addr, 0, 2, wbuf),
-        i2c_msg(addr, I2C_M_RD, nbytes, rbuf),
-    )
-    fcntl.ioctl(fd, I2C_RDWR, i2c_rdwr_ioctl_data(msgs, 2))
-    return bytes(rbuf)
 
-def probe():
+def rd32(fd, addr, reg):
+    w = (ctypes.c_uint8 * 2)((reg >> 8) & 0xff, reg & 0xff)
+    r = (ctypes.c_uint8 * 4)()
+    msgs = (i2c_msg * 2)(i2c_msg(addr, 0, 2, w), i2c_msg(addr, I2C_M_RD, 4, r))
+    fcntl.ioctl(fd, I2C_RDWR, i2c_rdwr_ioctl_data(msgs, 2))
+    return struct.unpack(">I", bytes(r))[0]
+
+
+def rd32s(fd, addr, reg):
+    return struct.unpack(">i", struct.pack(">I", rd32(fd, addr, reg)))[0]
+
+
+def wr32(fd, addr, reg, val):
+    b = struct.pack(">HI", reg, val & 0xffffffff)
+    w = (ctypes.c_uint8 * 6)(*b)
+    msg = i2c_msg(addr, 0, 6, w)
+    fcntl.ioctl(fd, I2C_RDWR, i2c_rdwr_ioctl_data(ctypes.pointer(msg), 1))
+
+
+def load_cfg():
+    cfg = {"enabled": True, "swap": False, "haptic": True, "stage": "any"}
+    try:
+        cfg.update(json.load(open(CFG_FILE, encoding="utf-8")))
+    except Exception:
+        pass
+    return cfg
+
+
+def save_cfg(cfg):
+    with open(CFG_FILE, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    subprocess.run(["systemctl", "restart", "nx-vmouse.service"], check=False)
+
+
+def discover():
     out = {}
     for p in sorted(glob.glob("/sys/bus/i2c/devices/i2c-*")):
         bus = int(os.path.basename(p).split("-")[1])
         dev = os.path.realpath(p + "/device")
         if "880000.i2c" in dev:
-            key, addr, irq_gpio = "left", 0x12, 62
+            out["left"] = (bus, 0x12, 62)
         elif "98c000.i2c" in dev:
-            key, addr, irq_gpio = "right", 0x13, 63
-        else:
-            continue
-        try:
-            fd = os.open(f"/dev/i2c-{bus}", os.O_RDWR)
-            chip_id = read_reg16(fd, addr, 0x0000, 4).hex()
-            os.close(fd)
-            out[key] = {"bus": f"i2c-{bus}", "addr": f"0x{addr:02x}", "irq_gpio": irq_gpio, "chip_id": chip_id, "online": True}
-        except OSError as e:
-            out[key] = {"bus": f"i2c-{bus}", "addr": f"0x{addr:02x}", "irq_gpio": irq_gpio, "online": False, "error": str(e)}
+            out["right"] = (bus, 0x13, 63)
     return out
 
+
+def probe():
+    out = {"config": load_cfg(), "chips": {}}
+    for side, (bus, addr, irq_gpio) in discover().items():
+        try:
+            fd = os.open(f"/dev/i2c-{bus}", os.O_RDWR)
+            chip_id = rd32(fd, addr, REG_CHIPID)
+            stat0 = rd32(fd, addr, REG_STAT0)
+            base0 = rd32s(fd, addr, REG_BASE_CH0) >> 10
+            diff0 = rd32s(fd, addr, REG_DIFF_CH0) >> 10
+            os.close(fd)
+            out["chips"][side] = {
+                "bus": f"i2c-{bus}",
+                "addr": f"0x{addr:02x}",
+                "irq_gpio": irq_gpio,
+                "chip_id": f"0x{chip_id:08x}",
+                "stat0": f"0x{stat0:08x}",
+                "pressed": bool(stat0 & 0x0101),
+                "baseline": base0,
+                "diff": diff0,
+                "online": True,
+            }
+        except OSError as e:
+            out["chips"][side] = {"bus": f"i2c-{bus}", "addr": f"0x{addr:02x}", "online": False, "error": str(e)}
+    return out
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd in ("status", "probe"):
+        print(json.dumps(probe(), indent=2))
+    elif cmd == "recal":
+        for side, (bus, addr, _) in discover().items():
+            fd = os.open(f"/dev/i2c-{bus}", os.O_RDWR)
+            scan = rd32(fd, addr, REG_SCANCTRL0)
+            wr32(fd, addr, REG_SCANCTRL0, scan | 0xff00)
+            os.close(fd)
+        print("OK: AOT recalibration triggered on both AW96205 triggers")
+    elif cmd == "monitor":
+        chips = discover()
+        fds = {s: os.open(f"/dev/i2c-{b}", os.O_RDWR) for s, (b, _, _) in chips.items()}
+        try:
+            while True:
+                parts = []
+                for s in ("left", "right"):
+                    if s in fds:
+                        _, addr, _ = chips[s]
+                        st = rd32(fds[s], addr, REG_STAT0)
+                        df = rd32s(fds[s], addr, REG_DIFF_CH0) >> 10
+                        flag = "[PRESS]" if (st & 0x0101) else "       "
+                        parts.append(f"{s.upper()}: stat=0x{st:04x} diff={df:6d} {flag}")
+                print("\r" + " | ".join(parts), end="", flush=True)
+                time.sleep(0.05)
+        except KeyboardInterrupt:
+            print()
+        finally:
+            for fd in fds.values():
+                os.close(fd)
+    elif cmd == "swap":
+        cfg = load_cfg()
+        cfg["swap"] = not cfg.get("swap", False)
+        save_cfg(cfg)
+        print(f"OK: swap={cfg['swap']}")
+    elif cmd == "mode" and len(sys.argv) > 2:
+        m = "firm" if sys.argv[2] == "firm" else "any"
+        cfg = load_cfg()
+        cfg["stage"] = m
+        save_cfg(cfg)
+        print(f"OK: stage={m}")
+    elif cmd == "haptic" and len(sys.argv) > 2:
+        cfg = load_cfg()
+        cfg["haptic"] = sys.argv[2].lower() in ("1", "on", "true")
+        save_cfg(cfg)
+        print(f"OK: haptic={cfg['haptic']}")
+    elif cmd in ("on", "off"):
+        cfg = load_cfg()
+        cfg["enabled"] = (cmd == "on")
+        save_cfg(cfg)
+        print(f"OK: enabled={cfg['enabled']}")
+    else:
+        print("Usage: nx-triggers [status|monitor|recal|swap|mode any|firm|haptic on|off|on|off]")
+
+
 if __name__ == "__main__":
-    print(json.dumps(probe(), indent=2))
+    main()
