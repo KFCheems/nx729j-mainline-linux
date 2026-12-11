@@ -30,7 +30,7 @@ case "$CMD" in
     fi
     ;;
   rotate)
-    DEG="${2:-90}"
+    DEG="${2:-270}"
     SCALE="${3:-2.0}"
     [ "$DEG" = "0" ] || [ "$DEG" = "normal" ] && { DEG="normal"; SCALE="${3:-2.5}"; }
     sudo -u ai XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-0 wlr-randr --output DSI-1 --transform "$DEG" --scale "$SCALE"

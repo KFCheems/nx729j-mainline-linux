@@ -4,5 +4,5 @@ profile docked {
 }
 
 profile handheld {
-    output DSI-1 enable scale 2.0 transform 90
+    output DSI-1 enable scale 2.0 transform 270
 }
