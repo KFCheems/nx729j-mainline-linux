@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-status}" in
+  on|start)
+    systemctl start nx-vmouse.service
+    echo "VMOUSE_ON"
+    ;;
+  off|stop)
+    systemctl stop nx-vmouse.service
+    echo "VMOUSE_OFF (direct touch active)"
+    ;;
+  toggle)
+    if systemctl is-active --quiet nx-vmouse.service; then
+      systemctl stop nx-vmouse.service
+      /usr/local/bin/nx-haptic pattern click >/dev/null 2>&1 &
+      echo "VMOUSE_OFF"
+    else
+      systemctl start nx-vmouse.service
+      /usr/local/bin/nx-haptic pattern switch-up >/dev/null 2>&1 &
+      echo "VMOUSE_ON"
+    fi
+    ;;
+  orient)
+    echo "${2:-270}" > /etc/nx-vmouse.orient
+    systemctl restart nx-vmouse.service
+    echo "VMOUSE_ORIENT=${2:-270}"
+    ;;
+  status)
+    echo "vmouse=$(systemctl is-active nx-vmouse.service 2>/dev/null || true)"
+    echo "orient=$(cat /etc/nx-vmouse.orient 2>/dev/null || echo 270)"
+    ;;
+  *)
+    echo "Usage: nx-vmouse-ctl {on|off|toggle|orient <0|90|180|270>|status}" >&2
+    exit 1
+    ;;
+esac

@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""
+nx-vmouse: Precision Virtual Trackpad / Mouse Daemon for RedMagic 8 Pro (NX729J)
+Grabs Goodix GT9916 multi-touch (EVIOCGRAB) and emits a uinput relative mouse with
+zero-latency AW86927 linear haptic confirmation:
+  - 1-finger short tap            -> Left Click (double-tap = Double Click)
+  - 1-finger slide                -> Relative cursor move (with acceleration)
+  - 1-finger tap + hold/drag      -> Left-Button Hold & Drag (Gesture 1)
+  - 1-finger hold still 350ms     -> Left-Button Hold & Drag + haptic click (Gesture 3)
+  - 2-finger short tap            -> Right Click + haptic tick
+  - 2-finger slide                -> Mouse Wheel Scroll (vertical + horizontal)
+  - 3-finger slide                -> Left-Button Hold & Drag + haptic click (Gesture 2)
+"""
+import fcntl
+import glob
+import math
+import os
+import select
+import signal
+import struct
+import sys
+import threading
+import time
+
+# Linux input constants
+EV_SYN = 0x00
+EV_KEY = 0x01
+EV_REL = 0x02
+EV_ABS = 0x03
+EV_FF  = 0x15
+
+SYN_REPORT = 0
+
+BTN_LEFT   = 0x110
+BTN_RIGHT  = 0x111
+BTN_MIDDLE = 0x112
+
+REL_X      = 0x00
+REL_Y      = 0x01
+REL_HWHEEL = 0x06
+REL_WHEEL  = 0x08
+
+ABS_MT_SLOT        = 0x2f
+ABS_MT_TRACKING_ID = 0x39
+ABS_MT_POSITION_X  = 0x35
+ABS_MT_POSITION_Y  = 0x36
+
+# ioctl numbers (aarch64)
+EVIOCGRAB    = 0x40044590
+EVIOCSFF     = 0x40304580
+EVIOCRMFF    = 0x40044581
+FF_RUMBLE    = 0x50
+
+UI_SET_EVBIT  = 0x40045564
+UI_SET_KEYBIT = 0x40045565
+UI_SET_RELBIT = 0x40045566
+UI_DEV_SETUP  = 0x405c5503
+UI_DEV_CREATE = 0x5501
+UI_DEV_DESTROY = 0x5502
+BUS_VIRTUAL   = 0x06
+
+# Event struct on 64-bit Linux: struct input_event { timeval(16B), u16 type, u16 code, s32 value }
+EVENT_FMT = "<qqHHi"
+EVENT_SIZE = struct.calcsize(EVENT_FMT)
+
+# Tuning parameters
+SUBPIXEL_DIV     = 16.0     # Goodix GT9916 16x subpixel units -> 1 physical px
+BASE_SENSITIVITY = 0.72     # Base px -> mouse mickeys
+ACCEL_GAIN       = 0.035    # Smooth acceleration for fast swipes
+MAX_GAIN         = 2.6
+MOVE_THRESH_PX   = 11.0     # Movement threshold to distinguish tap vs slide
+TAP_MAX_TIME     = 0.26     # Max duration for single/double-finger tap
+DOUBLE_TAP_WIN   = 0.25     # Window after 1st tap for Tap-and-Drag
+LONG_PRESS_TIME  = 0.35     # Hold-still duration for Long-Press-to-Drag
+SCROLL_STEP_PX   = 32.0     # Pixels per wheel detent
+ORIENTATION_FILE = "/etc/nx-vmouse.orient"
+
+RUNNING = True
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def handle_sig(_s, _f):
+    global RUNNING
+    RUNNING = False
+
+
+def read_orientation():
+    try:
+        val = int(open(ORIENTATION_FILE).read().strip())
+        if val in (0, 90, 180, 270):
+            return val
+    except Exception:
+        pass
+    return 270
+
+
+def find_input_device(substr):
+    for ev in sorted(glob.glob("/dev/input/event*")):
+        base = os.path.basename(ev)
+        p = f"/sys/class/input/{base}/device/name"
+        try:
+            if substr.lower() in open(p).read().lower():
+                return ev
+        except Exception:
+            pass
+    return None
+
+
+class HapticFeedback:
+    def __init__(self):
+        self.ev = find_input_device("aw86927")
+        self.lock = threading.Lock()
+
+    def tick(self, duration_ms=18, strength=65):
+        if not self.ev:
+            return
+        threading.Thread(target=self._pulse, args=(duration_ms, strength), daemon=True).start()
+
+    def _pulse(self, duration_ms, strength):
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            mag = max(0, min(0xFFFF, int(strength * 0xFFFF / 100)))
+            fd = os.open(self.ev, os.O_RDWR)
+            try:
+                buf = bytearray(struct.pack("<HhHHHHH2xHH28x", FF_RUMBLE, -1, 0, 0, 0, duration_ms, 0, mag, mag))
+                fcntl.ioctl(fd, EVIOCSFF, buf)
+                eff_id = struct.unpack_from("<h", buf, 2)[0]
+                os.write(fd, struct.pack(EVENT_FMT, 0, 0, EV_FF, eff_id, 1))
+                time.sleep(duration_ms / 1000.0 + 0.02)
+                fcntl.ioctl(fd, EVIOCRMFF, eff_id)
+            finally:
+                os.close(fd)
+        except Exception:
+            pass
+        finally:
+            self.lock.release()
+
+
+class VirtualMouse:
+    def __init__(self):
+        self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
+        fcntl.ioctl(self.fd, UI_SET_KEYBIT, BTN_LEFT)
+        fcntl.ioctl(self.fd, UI_SET_KEYBIT, BTN_RIGHT)
+        fcntl.ioctl(self.fd, UI_SET_KEYBIT, BTN_MIDDLE)
+        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_REL)
+        fcntl.ioctl(self.fd, UI_SET_RELBIT, REL_X)
+        fcntl.ioctl(self.fd, UI_SET_RELBIT, REL_Y)
+        fcntl.ioctl(self.fd, UI_SET_RELBIT, REL_WHEEL)
+        fcntl.ioctl(self.fd, UI_SET_RELBIT, REL_HWHEEL)
+
+        # struct uinput_setup { struct input_id id (8B); char name[80]; __u32 ff_effects_max; } = 92 bytes
+        name = b"NX729J Virtual Trackpad"
+        setup = struct.pack("<HHHH80sI", BUS_VIRTUAL, 0x1234, 0x5678, 1, name, 0)
+        fcntl.ioctl(self.fd, UI_DEV_SETUP, setup)
+        fcntl.ioctl(self.fd, UI_DEV_CREATE)
+        self.left_down = False
+
+    def _emit(self, etype, code, val):
+        os.write(self.fd, struct.pack(EVENT_FMT, 0, 0, etype, code, int(val)))
+
+    def sync(self):
+        self._emit(EV_SYN, SYN_REPORT, 0)
+
+    def move(self, dx, dy):
+        if dx or dy:
+            if dx:
+                self._emit(EV_REL, REL_X, dx)
+            if dy:
+                self._emit(EV_REL, REL_Y, dy)
+            self.sync()
+
+    def scroll(self, dy_steps, dx_steps=0):
+        if dy_steps or dx_steps:
+            if dy_steps:
+                self._emit(EV_REL, REL_WHEEL, dy_steps)
+            if dx_steps:
+                self._emit(EV_REL, REL_HWHEEL, dx_steps)
+            self.sync()
+
+    def set_left(self, down):
+        if down != self.left_down:
+            self.left_down = down
+            self._emit(EV_KEY, BTN_LEFT, 1 if down else 0)
+            self.sync()
+
+    def click(self, btn):
+        self._emit(EV_KEY, btn, 1)
+        self.sync()
+        self._emit(EV_KEY, btn, 0)
+        self.sync()
+
+    def close(self):
+        try:
+            self.set_left(False)
+            fcntl.ioctl(self.fd, UI_DEV_DESTROY)
+            os.close(self.fd)
+        except Exception:
+            pass
+
+
+def rotate_delta(dx_raw, dy_raw, orient):
+    dx = dx_raw / SUBPIXEL_DIV
+    dy = dy_raw / SUBPIXEL_DIV
+    if orient == 270:
+        return -dy, dx
+    elif orient == 90:
+        return dy, -dx
+    elif orient == 180:
+        return -dx, -dy
+    return dx, dy
+
+
+def main():
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    ts_dev = find_input_device("Goodix Berlin")
+    if not ts_dev:
+        log("ERROR: Goodix touchscreen not found")
+        sys.exit(1)
+
+    orient = read_orientation()
+    haptic = HapticFeedback()
+    vm = VirtualMouse()
+    ts_fd = os.open(ts_dev, os.O_RDONLY | os.O_NONBLOCK)
+    fcntl.ioctl(ts_fd, EVIOCGRAB, 1)
+    log(f"nx-vmouse started: grabbed {ts_dev} -> uinput virtual trackpad (orient={orient})")
+
+    # Multi-touch slot tracking: slot -> {id, x, y, start_x, start_y, prev_x, prev_y}
+    cur_slot = 0
+    slots = {}
+
+    # Gesture state
+    # States: IDLE, ONE_MAYBE_TAP, ONE_MOVE, TAP_DRAG_HOLD, LONG_DRAG, TWO_MAYBE_TAP, TWO_SCROLL, THREE_DRAG
+    state = "IDLE"
+    gesture_start_t = 0.0
+    max_fingers = 0
+    last_single_tap_t = 0.0
+    tap_drag_moved = False
+
+    # Subpixel accumulators
+    acc_x = 0.0
+    acc_y = 0.0
+    scroll_acc_y = 0.0
+    scroll_acc_x = 0.0
+
+    def active_slots():
+        return [s for s in slots.values() if s["id"] != -1]
+
+    def centroid(act):
+        cx = sum(s["x"] for s in act) / len(act)
+        cy = sum(s["y"] for s in act) / len(act)
+        return cx, cy
+
+    prev_cx = prev_cy = 0.0
+    start_cx = start_cy = 0.0
+
+    try:
+        while RUNNING:
+            # Compute select timeout for 350ms Long-Press-to-Drag
+            timeout = 0.5
+            if state == "ONE_MAYBE_TAP":
+                rem = LONG_PRESS_TIME - (time.monotonic() - gesture_start_t)
+                timeout = max(0.005, rem)
+
+            rlist, _, _ = select.select([ts_fd], [], [], timeout)
+            now = time.monotonic()
+
+            # Check Long-Press-to-Drag timer firing while finger is still
+            if not rlist:
+                if state == "ONE_MAYBE_TAP" and (now - gesture_start_t) >= LONG_PRESS_TIME:
+                    state = "LONG_DRAG"
+                    vm.set_left(True)
+                    haptic.tick(22, 75)
+                continue
+
+            # Drain all pending input events
+            try:
+                data = os.read(ts_fd, EVENT_SIZE * 128)
+            except BlockingIOError:
+                continue
+            if not data:
+                continue
+
+            n = len(data) // EVENT_SIZE
+            for i in range(n):
+                _, _, etype, code, val = struct.unpack_from(EVENT_FMT, data, i * EVENT_SIZE)
+                if etype == EV_ABS:
+                    if code == ABS_MT_SLOT:
+                        cur_slot = val
+                    elif code == ABS_MT_TRACKING_ID:
+                        s = slots.setdefault(cur_slot, {"id": -1, "x": 0, "y": 0})
+                        s["id"] = val
+                        if val != -1:
+                            s["fresh"] = True
+                    elif code == ABS_MT_POSITION_X:
+                        s = slots.setdefault(cur_slot, {"id": 0, "x": 0, "y": 0})
+                        s["x"] = val
+                    elif code == ABS_MT_POSITION_Y:
+                        s = slots.setdefault(cur_slot, {"id": 0, "x": 0, "y": 0})
+                        s["y"] = val
+                elif etype == EV_SYN and code == SYN_REPORT:
+                    act = active_slots()
+                    cnt = len(act)
+
+                    if cnt == 0:
+                        # All fingers lifted -> finalize gesture
+                        dur = now - gesture_start_t
+                        if state == "ONE_MAYBE_TAP" and max_fingers == 1 and dur <= TAP_MAX_TIME:
+                            vm.click(BTN_LEFT)
+                            last_single_tap_t = now
+                        elif state == "TAP_DRAG_HOLD":
+                            vm.set_left(False)
+                            if not tap_drag_moved and dur <= 0.22:
+                                # Quick 2nd tap -> natural double-click already completed by set_left(True->False)!
+                                last_single_tap_t = 0.0
+                        elif state in ("LONG_DRAG", "THREE_DRAG"):
+                            vm.set_left(False)
+                        elif state == "TWO_MAYBE_TAP" and max_fingers == 2 and dur <= 0.30:
+                            vm.click(BTN_RIGHT)
+                            haptic.tick(16, 60)
+
+                        state = "IDLE"
+                        max_fingers = 0
+                        acc_x = acc_y = scroll_acc_x = scroll_acc_y = 0.0
+                        continue
+
+                    # At least 1 finger down
+                    cx, cy = centroid(act)
+
+                    if state == "IDLE":
+                        gesture_start_t = now
+                        max_fingers = cnt
+                        start_cx = prev_cx = cx
+                        start_cy = prev_cy = cy
+                        acc_x = acc_y = scroll_acc_x = scroll_acc_y = 0.0
+                        if cnt >= 3:
+                            state = "THREE_DRAG"
+                            vm.set_left(True)
+                            haptic.tick(18, 70)
+                        elif cnt == 2:
+                            state = "TWO_MAYBE_TAP"
+                        else:
+                            # Check Gesture 1: Tap-and-Drag (2nd touch within DOUBLE_TAP_WIN of 1st tap)
+                            if (now - last_single_tap_t) <= DOUBLE_TAP_WIN:
+                                state = "TAP_DRAG_HOLD"
+                                tap_drag_moved = False
+                                vm.set_left(True)
+                                haptic.tick(16, 65)
+                            else:
+                                state = "ONE_MAYBE_TAP"
+                        continue
+
+                    # Finger count increased mid-gesture
+                    if cnt > max_fingers:
+                        max_fingers = cnt
+                        prev_cx, prev_cy = cx, cy
+                        start_cx, start_cy = cx, cy
+                        if cnt >= 3 and state not in ("THREE_DRAG",):
+                            state = "THREE_DRAG"
+                            vm.set_left(True)
+                            haptic.tick(18, 70)
+                        elif cnt == 2 and state in ("ONE_MAYBE_TAP", "ONE_MOVE"):
+                            state = "TWO_MAYBE_TAP"
+                            scroll_acc_x = scroll_acc_y = 0.0
+                        continue
+
+                    # If fingers decreased while in multi-finger mode, re-anchor centroid to prevent jump
+                    if any(s.pop("fresh", False) for s in act):
+                        prev_cx, prev_cy = cx, cy
+                        continue
+
+                    dx_raw = cx - prev_cx
+                    dy_raw = cy - prev_cy
+                    prev_cx, prev_cy = cx, cy
+
+                    # Guard against sudden huge jump when 1 finger lifts from 2- or 3-finger touch
+                    if abs(dx_raw) > 2500 or abs(dy_raw) > 2500:
+                        continue
+
+                    dx, dy = rotate_delta(dx_raw, dy_raw, orient)
+                    dist_from_start = math.hypot(*rotate_delta(cx - start_cx, cy - start_cy, orient))
+
+                    if state == "ONE_MAYBE_TAP":
+                        if dist_from_start >= MOVE_THRESH_PX:
+                            state = "ONE_MOVE"
+                    elif state == "TWO_MAYBE_TAP":
+                        if dist_from_start >= MOVE_THRESH_PX + 3.0:
+                            state = "TWO_SCROLL"
+                    elif state == "TAP_DRAG_HOLD":
+                        if dist_from_start >= 6.0:
+                            tap_drag_moved = True
+
+                    if state in ("ONE_MOVE", "TAP_DRAG_HOLD", "LONG_DRAG", "THREE_DRAG"):
+                        speed = math.hypot(dx, dy)
+                        gain = min(MAX_GAIN, BASE_SENSITIVITY + speed * ACCEL_GAIN)
+                        acc_x += dx * gain
+                        acc_y += dy * gain
+                        mx = int(acc_x)
+                        my = int(acc_y)
+                        if mx or my:
+                            acc_x -= mx
+                            acc_y -= my
+                            vm.move(mx, my)
+                    elif state == "TWO_SCROLL":
+                        scroll_acc_y += dy
+                        scroll_acc_x += dx
+                        sy = int(scroll_acc_y / SCROLL_STEP_PX)
+                        sx = int(scroll_acc_x / SCROLL_STEP_PX)
+                        if sy or sx:
+                            scroll_acc_y -= sy * SCROLL_STEP_PX
+                            scroll_acc_x -= sx * SCROLL_STEP_PX
+                            # Natural scroll: dragging fingers up scrolls content down (wheel -1)
+                            vm.scroll(sy, -sx)
+    finally:
+        try:
+            fcntl.ioctl(ts_fd, EVIOCGRAB, 0)
+            os.close(ts_fd)
+        except Exception:
+            pass
+        vm.close()
+        log("nx-vmouse stopped cleanly")
+
+
+if __name__ == "__main__":
+    main()
