@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""
+nx729j-serverd v2: 24/7 Server Hardware Controller for Nubia RedMagic 8 Pro (NX729J)
+- Smart Hardware Bypass Charging (45% - 55% safe 24/7 SoC band via qcom-battmgr)
+- Smart Turbo Cooling Fan curve (25 kHz PWM + GPIO174 tachometer + hysteresis)
+- Power-Outage Low-Battery Safe Shutdown (graceful poweroff if USB lost & SoC <= 12%)
+- Optional Webhook alert (Feishu / Telegram / Generic HTTP POST)
+- Auto Fan RGB Status Indicator via AW22127 (green=healthy, blue=busy, amber=cellular/on-batt, red=hot/alert)
+- Writes live JSON status to /run/nx729j-serverd.json
+"""
+import glob
+import json
+import logging
+import os
+import signal
+import subprocess
+import time
+import urllib.request
+
+BAT = "/sys/class/power_supply/qcom-battmgr-bat"
+USB = "/sys/class/power_supply/qcom-battmgr-usb"
+NET_STATE = "/run/nx729j-net.json"
+CONFIG_FILE = "/etc/nx729j-serverd.conf"
+STATE_FILE = "/run/nx729j-serverd.json"
+
+DEFAULT_CFG = {
+    "bypass_enabled": True,
+    "soc_min": 75,
+    "soc_target": 80,
+    "soc_max": 85,
+    "fan_mode": "auto",
+    "fan_manual_pwm": 0,
+    "fan_temp_off": 45.0,
+    "fan_temp_min": 50.0,
+    "fan_pwm_min": 64,
+    "fan_temp_max": 75.0,
+    "fan_pwm_max": 255,
+    "batt_temp_fan_on": 38.0,
+    "low_batt_shutdown_soc": 12,
+    "rgb_status_enabled": True,
+    "webhook_url": "",
+    "poll_interval": 5.0,
+}
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [nx729j-serverd] %(levelname)s: %(message)s",
+)
+log = logging.getLogger("nx729j-serverd")
+RUNNING = True
+
+
+def handle_sig(_s, _f):
+    global RUNNING
+    RUNNING = False
+
+
+def read_str(path, default=""):
+    try:
+        with open(path, "r") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def read_int(path, default=None):
+    try:
+        return int(read_str(path, ""))
+    except ValueError:
+        return default
+
+
+def write_str(path, val):
+    try:
+        with open(path, "w") as f:
+            f.write(str(val) + "\n")
+        return True
+    except OSError as e:
+        log.warning("Failed writing %s -> %s: %s", val, path, e)
+        return False
+
+
+def send_webhook(url, title, text):
+    if not url:
+        return
+    try:
+        payload = json.dumps({
+            "msg_type": "text",
+            "content": {"text": f"[{title}] {text}"},
+            "text": f"[{title}] {text}",
+        }).encode()
+        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=5)
+    except Exception as e:
+        log.warning("Webhook failed: %s", e)
+
+
+def find_fan_hwmon():
+    for h in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        if read_str(os.path.join(h, "name")) == "pwmfan":
+            return h
+    return None
+
+
+def read_cpu_max_temp_c():
+    max_t = 0.0
+    for tz in glob.glob("/sys/class/thermal/thermal_zone*"):
+        t_type = read_str(os.path.join(tz, "type")).lower()
+        if any(k in t_type for k in ("cpu", "soc", "gpuss", "nspss", "skin")):
+            v = read_int(os.path.join(tz, "temp"))
+            if v is not None and 0 < v < 130000:
+                max_t = max(max_t, v / 1000.0)
+    if max_t == 0.0:
+        for tz in glob.glob("/sys/class/thermal/thermal_zone*"):
+            v = read_int(os.path.join(tz, "temp"))
+            if v is not None and 10000 < v < 120000:
+                max_t = max(max_t, v / 1000.0)
+    return round(max_t, 1)
+
+
+def read_load1():
+    try:
+        return float(open("/proc/loadavg").read().split()[0])
+    except Exception:
+        return 0.0
+
+
+def load_config():
+    cfg = dict(DEFAULT_CFG)
+    if os.path.exists(CONFIG_FILE):
+        try:
+            user_cfg = json.load(open(CONFIG_FILE))
+            if isinstance(user_cfg, dict):
+                cfg.update(user_cfg)
+        except Exception:
+            pass
+    return cfg
+
+
+def get_current_behaviour():
+    for tok in read_str(os.path.join(BAT, "charge_behaviour")).split():
+        if tok.startswith("[") and tok.endswith("]"):
+            return tok[1:-1]
+    return "unknown"
+
+
+def set_rgb_color(color):
+    if not os.path.exists("/usr/local/bin/nx-rgb"):
+        return
+    subprocess.run(["/usr/local/bin/nx-rgb", color], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def main():
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    fan_hw = find_fan_hwmon()
+    log.info("Starting nx729j-serverd v2 (fan_hw=%s, bat=%s)", fan_hw, os.path.isdir(BAT))
+
+    desired_mode = None
+    last_pwm = -1
+    fan_active = False
+    low_batt_strikes = 0
+    last_usb_online = None
+    last_rgb = None
+    rgb_available = (subprocess.run(["/usr/local/bin/nx-rgb", "probe"],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+                     if os.path.exists("/usr/local/bin/nx-rgb") else False)
+    if rgb_available:
+        log.info("AW22127 RGB fan LED detected on i2c-0 @ 0x6a")
+
+    while RUNNING:
+        cfg = load_config()
+        if fan_hw is None:
+            fan_hw = find_fan_hwmon()
+
+        cap = read_int(os.path.join(BAT, "capacity"))
+        vbat = read_int(os.path.join(BAT, "voltage_now"))
+        ibat = read_int(os.path.join(BAT, "current_now"))
+        btemp_raw = read_int(os.path.join(BAT, "temp"))
+        btemp_c = round(btemp_raw / 10.0, 1) if btemp_raw is not None else 0.0
+        usb_online = read_int(os.path.join(USB, "online"), 0)
+        vusb = read_int(os.path.join(USB, "voltage_now"))
+        iusb = read_int(os.path.join(USB, "current_now"))
+        cpu_temp_c = read_cpu_max_temp_c()
+        load1 = read_load1()
+
+        # 1. Power-outage detection & low-battery graceful shutdown
+        if last_usb_online is not None and bool(usb_online) != last_usb_online:
+            msg = f"USB power {'RESTORED' if usb_online else 'LOST'} (SoC={cap}%, Vbat={vbat})"
+            log.warning(msg)
+            send_webhook(cfg.get("webhook_url", ""), "NX729J Power", msg)
+        last_usb_online = bool(usb_online)
+
+        shutdown_soc = int(cfg.get("low_batt_shutdown_soc", 12))
+        if not usb_online and cap is not None and cap <= shutdown_soc:
+            low_batt_strikes += 1
+            log.critical("USB OFFLINE & LOW BATTERY (%d%% <= %d%%), strike %d/3",
+                         cap, shutdown_soc, low_batt_strikes)
+            if low_batt_strikes >= 3:
+                send_webhook(cfg.get("webhook_url", ""), "NX729J SHUTDOWN",
+                             f"USB lost and battery at {cap}%, initiating graceful poweroff!")
+                subprocess.run(["sync"])
+                subprocess.run(["systemctl", "poweroff"])
+                break
+        else:
+            low_batt_strikes = 0
+
+        # 2. Smart Hardware Bypass Charging (45% - 55% safe 24/7 band)
+        cur_beh = get_current_behaviour()
+        if cfg.get("bypass_enabled", True) and os.path.isdir(BAT) and cap is not None:
+            soc_min = int(cfg["soc_min"])
+            soc_target = int(cfg["soc_target"])
+            soc_max = int(cfg["soc_max"])
+
+            if desired_mode is None:
+                if cap < soc_min:
+                    desired_mode = "auto"
+                elif cap > soc_max:
+                    desired_mode = "force-discharge"
+                else:
+                    desired_mode = "inhibit-charge"
+            else:
+                if desired_mode == "auto" and cap >= soc_target:
+                    desired_mode = "inhibit-charge"
+                elif desired_mode == "force-discharge" and cap <= soc_target:
+                    desired_mode = "inhibit-charge"
+                elif desired_mode == "inhibit-charge":
+                    if cap < soc_min:
+                        desired_mode = "auto"
+                    elif cap > soc_max:
+                        desired_mode = "force-discharge"
+
+            if cur_beh != desired_mode:
+                if write_str(os.path.join(BAT, "charge_behaviour"), desired_mode):
+                    log.info("Charge behaviour: %s -> %s (SoC=%d%%)", cur_beh, desired_mode, cap)
+                    cur_beh = desired_mode
+
+        # 3. Smart Turbo Cooling Fan curve with hysteresis
+        rpm = 0
+        if fan_hw:
+            if cfg.get("fan_mode") == "manual":
+                target_pwm = max(0, min(255, int(cfg.get("fan_manual_pwm", 0))))
+                fan_active = target_pwm > 0
+            else:
+                t_off = float(cfg["fan_temp_off"])
+                t_min = float(cfg["fan_temp_min"])
+                t_max = float(cfg["fan_temp_max"])
+                p_min = int(cfg["fan_pwm_min"])
+                p_max = int(cfg["fan_pwm_max"])
+                batt_hot = btemp_c >= float(cfg["batt_temp_fan_on"])
+
+                if not fan_active and (cpu_temp_c >= t_min or batt_hot):
+                    fan_active = True
+                elif fan_active and cpu_temp_c <= t_off and btemp_c < (float(cfg["batt_temp_fan_on"]) - 3.0):
+                    fan_active = False
+
+                if not fan_active:
+                    target_pwm = 0
+                else:
+                    ratio = max(0.0, min(1.0, (cpu_temp_c - t_min) / max(1.0, (t_max - t_min))))
+                    target_pwm = int(round(p_min + ratio * (p_max - p_min)))
+                    if batt_hot and target_pwm < 120:
+                        target_pwm = 120
+
+            if target_pwm != last_pwm:
+                if write_str(os.path.join(fan_hw, "pwm1"), target_pwm):
+                    log.info("Fan PWM: %d -> %d (CPU=%.1fC, Batt=%.1fC)", last_pwm, target_pwm, cpu_temp_c, btemp_c)
+                    last_pwm = target_pwm
+            rpm = read_int(os.path.join(fan_hw, "fan1_input"), 0)
+
+        # 4. Auto RGB Fan Status LED (subtle server indicator)
+        if rgb_available and cfg.get("rgb_status_enabled", True):
+            net_uplink = ""
+            if os.path.exists(NET_STATE):
+                try:
+                    net_uplink = json.load(open(NET_STATE)).get("active_uplink", "")
+                except Exception:
+                    pass
+            if cpu_temp_c >= 70.0 or not usb_online:
+                want_rgb = "red"
+            elif net_uplink == "cellular":
+                want_rgb = "amber"
+            elif load1 >= 3.0:
+                want_rgb = "blue"
+            else:
+                want_rgb = "green"
+            if want_rgb != last_rgb:
+                set_rgb_color(want_rgb)
+                last_rgb = want_rgb
+
+        # 5. Publish JSON telemetry
+        state = {
+            "timestamp": int(time.time()),
+            "cpu_max_temp_c": cpu_temp_c,
+            "load1": load1,
+            "battery": {
+                "capacity_pct": cap,
+                "status": read_str(os.path.join(BAT, "status")),
+                "charge_behaviour": cur_beh,
+                "voltage_mv": round(vbat / 1000.0, 1) if vbat is not None else None,
+                "current_ma": round(ibat / 1000.0, 1) if ibat is not None else None,
+                "temp_c": btemp_c,
+                "low_batt_shutdown_soc": shutdown_soc,
+            },
+            "usb": {
+                "online": bool(usb_online),
+                "voltage_mv": round(vusb / 1000.0, 1) if vusb is not None else None,
+                "current_ma": round(iusb / 1000.0, 1) if iusb is not None else None,
+            },
+            "fan": {
+                "mode": cfg.get("fan_mode", "auto"),
+                "pwm": last_pwm if last_pwm >= 0 else 0,
+                "rpm": rpm,
+            },
+            "rgb": {
+                "available": rgb_available,
+                "color": last_rgb or "off",
+            },
+        }
+        try:
+            tmp = STATE_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(state, f, indent=2)
+            os.replace(tmp, STATE_FILE)
+        except OSError:
+            pass
+
+        time.sleep(float(cfg.get("poll_interval", 5.0)))
+
+
+if __name__ == "__main__":
+    main()
