@@ -6,12 +6,16 @@ Listens on 0.0.0.0:8088, zero external dependencies (pure Python 3 stdlib).
 import http.server
 import json
 import os
+import re
 import shutil
 import socketserver
 import subprocess
-import urllib.parse
+import time
 
 PORT = int(os.environ.get("NX_DASHBOARD_PORT", "8088"))
+
+_IMS_CACHE = {"ts": 0.0, "data": {"registered": False, "status": "unknown", "services": {}}}
+IMS_CACHE_TTL = 15.0
 
 HTML = r"""<!doctype html>
 <html lang="zh-CN">
@@ -26,14 +30,18 @@ h1{font-size:20px;margin:0 0 14px;display:flex;align-items:center;justify-conten
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:14px}
 .card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:14px}
 .card h2{font-size:13px;text-transform:uppercase;letter-spacing:.6px;color:var(--mut);margin:0 0 10px}
-.kv{display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid #21262d}
-.kv:last-child{border-bottom:none}.v{font-weight:600;font-variant-numeric:tabular-nums}
+.kv{display:flex;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px solid #21262d}
+.kv:last-child{border-bottom:none}.v{font-weight:600;font-variant-numeric:tabular-nums;text-align:right}
 .ok{color:var(--ok)}.warn{color:var(--warn)}.err{color:var(--err)}
 .btns{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
 button,a.btn{background:#21262d;color:var(--tx);border:1px solid var(--bd);border-radius:6px;padding:6px 10px;font-size:12px;cursor:pointer;text-decoration:none}
 button:hover,a.btn:hover{border-color:var(--acc);color:var(--acc)}
 input[type=range]{width:100%;margin-top:8px}
 pre{background:#0d1117;border:1px solid #21262d;border-radius:6px;padding:8px;overflow:auto;font-size:12px;margin:6px 0 0;max-height:180px}
+.sms-list{margin-top:8px;display:flex;flex-direction:column;gap:6px;max-height:220px;overflow:auto}
+.sms-item{background:#0d1117;border:1px solid #21262d;border-radius:6px;padding:8px;font-size:12px}
+.sms-meta{display:flex;justify-content:space-between;color:var(--mut);margin-bottom:4px;gap:8px}
+.sms-otp{display:inline-block;padding:1px 6px;border-radius:4px;background:#23863633;color:var(--ok);border:1px solid #23863666;font-weight:600}
 </style>
 </head>
 <body>
@@ -76,19 +84,36 @@ pre{background:#0d1117;border:1px solid #21262d;border-radius:6px;padding:8px;ov
     </div>
   </div>
   <div class="card"><h2>网络 & 4G/5G SIM 永不断网</h2><div id="net"></div></div>
+  <div class="card" style="grid-column:1/-1">
+    <h2>5G 短信收件箱 (SMS over IMS)</h2>
+    <div id="sms-meta"></div>
+    <div class="btns">
+      <button onclick="smsTest()">发送测试推送</button>
+      <button onclick="refresh()">刷新状态</button>
+    </div>
+    <div class="sms-list" id="sms-list"></div>
+  </div>
   <div class="card" style="grid-column:1/-1"><h2>Docker 容器 & 核心服务</h2><pre id="docker">Loading...</pre></div>
 </div>
 <script>
 document.getElementById('novnc').href = location.protocol + '//' + location.hostname + ':6080/vnc.html';
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const row = (k,v,cls='') => `<div class="kv"><span>${k}</span><span class="v ${cls}">${v}</span></div>`;
 async function act(type, val){
   await fetch('/api/control', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({type, val:String(val)})});
   setTimeout(refresh, 400);
 }
+async function smsTest(){
+  const r = await fetch('/api/sms/test', {method:'POST'});
+  const j = await r.json().catch(() => ({}));
+  alert(j.ok ? ('测试推送结果: ' + (j.output || 'OK')) : ('推送失败: ' + (j.output || 'error')));
+  refresh();
+}
 async function refresh(){
   try {
     const d = await (await fetch('/api/status')).json();
     const s = d.server || {}, b = s.battery || {}, u = s.usb || {}, f = s.fan || {}, n = d.net || {}, m = n.modem || {};
+    const ims = d.ims || {}, sms = d.sms || {}, svcs = d.services || {};
     document.getElementById('uplink').textContent = (n.online ? '在线 · ' : '离线 · ') + (n.active_uplink || 'local');
     document.getElementById('sys').innerHTML =
       row('CPU 最高温度', (s.cpu_max_temp_c ?? '-') + ' °C', s.cpu_max_temp_c > 68 ? 'err' : 'ok') +
@@ -108,11 +133,24 @@ async function refresh(){
       row('PWM / 实测转速', `${f.pwm ?? 0}/255 · ${f.rpm ?? 0} RPM`) +
       row('RGB 状态灯', (s.rgb && s.rgb.available) ? s.rgb.color : 'N/A');
     document.getElementById('pwm').value = f.pwm || 0;
+    const imsText = ims.registered
+      ? `已注册 (SMS:${(ims.services||{}).sms||'ok'} · Voice:${(ims.services||{}).voice||'ok'})`
+      : (ims.status || '未注册');
     document.getElementById('net').innerHTML =
       row('当前出口', `${n.active_uplink || '-'} (${n.active_dev || '-'})`, n.online?'ok':'warn') +
       row('Tailscale IP', n.tailscale_ip || '未登录') +
       row('SIM 移动网络', m ? `${m.operator_name||m.operator_code||'SIM'} · ${m.state} · ${m.signal_pct}%` : '未检测到调制解调器') +
+      row('5G IMS / VoNR', esc(imsText), ims.registered ? 'ok' : 'warn') +
       row('本机 IP', Object.entries(n.interfaces||{}).map(([k,v])=>`${k}:${v.split('/')[0]}`).join(' | ') || '-');
+    document.getElementById('sms-meta').innerHTML =
+      row('IMS / SMS 服务', `81voltd:${esc(svcs['81voltd']||'-')} · nx-smsd:${esc(svcs['nx-smsd']||'-')}`,
+          (svcs['81voltd']==='active' && svcs['nx-smsd']==='active') ? 'ok' : 'warn') +
+      row('累计已收短信', `${sms.total_forwarded ?? 0} 条` + (sms.updated_at ? ` (更新于 ${esc(sms.updated_at)})` : '')) +
+      (sms.last_error ? row('最近错误', esc(sms.last_error), 'err') : '');
+    const list = sms.recent || [];
+    document.getElementById('sms-list').innerHTML = list.length
+      ? list.map(it => `<div class="sms-item"><div class="sms-meta"><span><b>${esc(it.number)}</b> ${it.otp ? `<span class="sms-otp">验证码 ${esc(it.otp)}</span>` : ''}</span><span>${esc(it.received_at || it.timestamp || '')}</span></div><div>${esc(it.text)}</div></div>`).join('')
+      : '<div class="sms-item" style="color:var(--mut)">暂无已接收短信</div>';
     document.getElementById('docker').textContent = d.docker || '(no containers)';
   } catch(e){}
 }
@@ -137,11 +175,71 @@ def get_mem_info():
     return tot, max(0, tot - avail), avail, stot, max(0, stot - sfree)
 
 
-def run_out(cmd):
+def run_out(cmd, timeout=3):
     try:
-        return subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT, timeout=3).strip()
+        return subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT, timeout=timeout).strip()
     except Exception:
         return ""
+
+
+def get_ims_status():
+    now = time.monotonic()
+    if now - _IMS_CACHE["ts"] < IMS_CACHE_TTL:
+        return _IMS_CACHE["data"]
+
+    result = {"registered": False, "status": "unavailable", "services": {}}
+    cid = None
+    try:
+        out1 = run_out(["qmicli", "-p", "-d", "qrtr://0", "--client-no-release-cid", "--imsa-bind=0"], timeout=3)
+        m_cid = re.search(r"CID:\s*'(\d+)'", out1)
+        if m_cid:
+            cid = m_cid.group(1)
+            out_reg = run_out(
+                ["qmicli", "-p", "-d", "qrtr://0", f"--client-cid={cid}", "--client-no-release-cid",
+                 "--imsa-get-ims-registration-status"],
+                timeout=3,
+            )
+            out_svc = run_out(
+                ["qmicli", "-p", "-d", "qrtr://0", f"--client-cid={cid}",
+                 "--imsa-get-ims-services-status"],
+                timeout=3,
+            )
+            cid = None  # released by out_svc
+            m_st = re.search(r"Status:\s*'([^']+)'", out_reg)
+            st = m_st.group(1) if m_st else "unknown"
+            result["status"] = st
+            result["registered"] = (st == "registered")
+            for key, label in (("sms", "SMS service"), ("voice", "Voice service"), ("vt", "Video Telephony service")):
+                m_s = re.search(rf"{label}:.*?Status:\s*'([^']+)'", out_svc, re.S)
+                if m_s:
+                    result["services"][key] = m_s.group(1)
+    except Exception:
+        pass
+    finally:
+        if cid:
+            run_out(["qmicli", "-p", "-d", "qrtr://0", f"--client-cid={cid}", "--imsa-noop"], timeout=2)
+
+    _IMS_CACHE["ts"] = now
+    _IMS_CACHE["data"] = result
+    return result
+
+
+def get_sms_state():
+    if os.path.exists("/run/nx729j-sms.json"):
+        try:
+            with open("/run/nx729j-sms.json", "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    if os.path.exists("/var/lib/nx-smsd/history.json"):
+        try:
+            with open("/var/lib/nx-smsd/history.json", "r", encoding="utf-8") as f:
+                hist = json.load(f)
+                msgs = hist.get("messages") or []
+                return {"total_forwarded": len(msgs), "recent": msgs[:10], "last_error": ""}
+        except Exception:
+            pass
+    return {"total_forwarded": 0, "recent": [], "last_error": ""}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -149,16 +247,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def _json(self, obj, code=200):
-        b = json.dumps(obj).encode()
+        b = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(b)))
         self.end_headers()
         self.wfile.write(b)
 
     def do_HEAD(self):
         if self.path in ("/", "/index", "/index.html"):
-            b = HTML.encode()
+            b = HTML.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(b)))
@@ -166,14 +264,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if self.path == "/api/status":
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
             return
         self.send_error(404)
 
     def do_GET(self):
         if self.path == "/" or self.path.startswith("/index"):
-            b = HTML.encode()
+            b = HTML.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(b)))
@@ -189,6 +287,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json({
                 "server": srv,
                 "net": net,
+                "ims": get_ims_status(),
+                "sms": get_sms_state(),
+                "services": {
+                    "81voltd": run_out(["systemctl", "is-active", "81voltd.service"], timeout=2) or "unknown",
+                    "nx-smsd": run_out(["systemctl", "is-active", "nx-smsd.service"], timeout=2) or "unknown",
+                },
                 "mem_total_mb": mt, "mem_used_mb": mu, "mem_avail_mb": ma,
                 "swap_total_mb": st, "swap_used_mb": su,
                 "disk_total_gb": round(du.total / (1024**3), 1),
@@ -201,6 +305,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self):
+        if self.path == "/api/sms/test":
+            out = run_out(["/usr/bin/python3", "/usr/local/sbin/nx-smsd", "--test"], timeout=15)
+            ok = "ok=True" in out
+            self._json({"ok": ok, "output": out}, 200 if ok else 500)
+            return
         if self.path == "/api/control":
             ln = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(ln) or b"{}")

@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""
+nx-smsd: Real-Time SMS Receiver & Webhook/Feishu Forwarder for NX729J (RedMagic 8 Pro)
+- Listens to ModemManager D-Bus Messaging.Added signals for instant delivery (works with SMS over IMS)
+- Fallback poll every 30s (handles multipart SMS completion & ModemManager restarts)
+- Stores recent history in /var/lib/nx-smsd/history.json & live state in /run/nx729j-sms.json
+- Optionally forwards received SMS as Feishu interactive cards when FEISHU_WEBHOOK_URL is configured
+  via environment or /etc/nx-smsd.conf
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+CONF_FILE = "/etc/nx-smsd.conf"
+STATE_DIR = "/var/lib/nx-smsd"
+HISTORY_FILE = os.path.join(STATE_DIR, "history.json")
+RUN_FILE = "/run/nx729j-sms.json"
+POLL_INTERVAL = int(os.environ.get("NX_SMS_POLL_INTERVAL", "30"))
+DELETE_AFTER_FORWARD = os.environ.get("NX_SMS_DELETE_AFTER_FORWARD", "1") != "0"
+
+RUNNING = True
+TRIGGER_EVENT = threading.Event()
+
+
+def log(msg):
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def handle_sig(_signum, _frame):
+    global RUNNING
+    RUNNING = False
+    TRIGGER_EVENT.set()
+
+
+def load_config():
+    cfg = {}
+    if os.path.exists(CONF_FILE):
+        try:
+            for line in open(CONF_FILE, "r", encoding="utf-8"):
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                cfg[k.strip()] = v.strip().strip("\x27\"")
+        except Exception as e:
+            log(f"load_config error: {e}")
+    url = os.environ.get("FEISHU_WEBHOOK_URL", cfg.get("FEISHU_WEBHOOK_URL", "")).strip()
+    kw = os.environ.get("FEISHU_KEYWORD", cfg.get("FEISHU_KEYWORD", "")).strip()
+    return url, kw
+
+
+def extract_otp(text):
+    if not text:
+        return ""
+    if not re.search(r"(验证码|校验码|动态码|确认码|安全码|code|otp|pin|verification)", text, re.I):
+        return ""
+    m = re.search(r"(?<!\d)(\d{4,8})(?!\d)", text)
+    return m.group(1) if m else ""
+
+
+def send_feishu_card(title, md_content, color="blue"):
+    url, kw = load_config()
+    if not url:
+        return True, "local-only (no FEISHU_WEBHOOK_URL configured)"
+    full_title = f"【{kw}】{title}" if kw else title
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+    card = {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": full_title},
+            "template": color,
+        },
+        "elements": [
+            {"tag": "div", "text": {"tag": "lark_md", "content": md_content}},
+            {
+                "tag": "note",
+                "elements": [
+                    {
+                        "tag": "plain_text",
+                        "content": f"NX729J SMS Forwarder • {now_str}",
+                    }
+                ],
+            },
+        ],
+    }
+    try:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps({"msg_type": "interactive", "card": card}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as r:
+            body = r.read().decode("utf-8", errors="replace")
+            try:
+                resp = json.loads(body)
+                if resp.get("code", 0) != 0 and resp.get("StatusCode", 0) != 0:
+                    return False, f"Feishu API error: {body[:200]}"
+            except Exception:
+                pass
+            return True, f"HTTP {r.status}"
+    except Exception as e:
+        return False, str(e)
+
+
+def run_mmcli_json(args, timeout=10):
+    try:
+        r = subprocess.run(
+            ["mmcli"] + args + ["-J"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if r.returncode != 0:
+            return None, r.stderr.strip() or r.stdout.strip()
+        return json.loads(r.stdout), ""
+    except Exception as e:
+        return None, str(e)
+
+
+def list_sms_paths():
+    data, err = run_mmcli_json(["-m", "any", "--messaging-list-sms"])
+    if data is None:
+        return [], err
+    paths = data.get("modem.messaging.sms") or []
+    return [p for p in paths if isinstance(p, str)], ""
+
+
+def read_sms(sms_path):
+    data, err = run_mmcli_json(["-s", sms_path])
+    if data is None:
+        return None, err
+    sms = data.get("sms") or {}
+    content = sms.get("content") or {}
+    props = sms.get("properties") or {}
+    return {
+        "path": sms.get("dbus-path") or sms_path,
+        "number": str(content.get("number") or "Unknown"),
+        "text": str(content.get("text") or ""),
+        "data": str(content.get("data") or ""),
+        "pdu_type": str(props.get("pdu-type") or ""),
+        "state": str(props.get("state") or ""),
+        "storage": str(props.get("storage") or ""),
+        "timestamp": str(props.get("timestamp") or ""),
+    }, ""
+
+
+def delete_sms(sms_path):
+    try:
+        r = subprocess.run(
+            ["mmcli", "-m", "any", f"--messaging-delete-sms={sms_path}"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return r.returncode == 0, (r.stderr.strip() or r.stdout.strip())
+    except Exception as e:
+        return False, str(e)
+
+
+def sms_fingerprint(item):
+    raw = "|".join([item["number"], item["timestamp"], item["text"], item["data"]])
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def load_history():
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {"seen": [], "messages": []}
+
+
+def save_state(history, last_error=""):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    history["seen"] = history.get("seen", [])[-300:]
+    history["messages"] = history.get("messages", [])[:100]
+    try:
+        tmp = HISTORY_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(history, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, HISTORY_FILE)
+    except Exception as e:
+        log(f"save history error: {e}")
+
+    runtime = {
+        "timestamp": int(time.time()),
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "delete_after_forward": DELETE_AFTER_FORWARD,
+        "total_forwarded": len(history["messages"]),
+        "last_error": last_error,
+        "recent": history["messages"][:10],
+    }
+    try:
+        tmp = RUN_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(runtime, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, RUN_FILE)
+    except Exception:
+        pass
+
+
+def process_inbox(history):
+    paths, err = list_sms_paths()
+    if err:
+        log(f"list_sms error: {err}")
+        save_state(history, last_error=err)
+        return
+
+    seen_set = set(history.get("seen", []))
+    has_receiving = False
+
+    for p in paths:
+        item, rerr = read_sms(p)
+        if rerr or not item:
+            log(f"read_sms {p} error: {rerr}")
+            continue
+
+        state = item["state"].lower()
+        pdu = item["pdu_type"].lower()
+        if state == "receiving":
+            has_receiving = True
+            log(f"SMS {p} still receiving (multipart), will retry shortly")
+            continue
+        if state != "received" and pdu != "deliver":
+            continue
+
+        fp = sms_fingerprint(item)
+        if fp in seen_set:
+            if DELETE_AFTER_FORWARD:
+                delete_sms(p)
+            continue
+
+        data_hex = item["data"]
+        body_text = item["text"] or (f"[binary] {data_hex}" if data_hex else "[empty]")
+        otp = extract_otp(body_text)
+        num = item["number"]
+        ts_str = item["timestamp"] or time.strftime("%Y-%m-%d %H:%M:%S")
+        lines = [
+            f"**From**: `{num}`",
+            f"**Time**: {ts_str}",
+        ]
+        if otp:
+            lines.append(f"**OTP**: `{otp}`")
+        lines.append(f"**Text**:\n{body_text}")
+        md = "\n".join(lines)
+
+        title = f"SMS Received · {num}"
+        ok, info = send_feishu_card(title, md, color="turquoise" if otp else "blue")
+        if ok:
+            log(f"Processed SMS {p} from {num} ({info})")
+            seen_set.add(fp)
+            history.setdefault("seen", []).append(fp)
+            history.setdefault("messages", []).insert(
+                0,
+                {
+                    "id": fp,
+                    "number": num,
+                    "timestamp": item["timestamp"],
+                    "received_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "otp": otp,
+                    "text": body_text,
+                },
+            )
+            if DELETE_AFTER_FORWARD:
+                delete_sms(p)
+            save_state(history, last_error="")
+        else:
+            log(f"Forward failed for {p}: {info}")
+            save_state(history, last_error=info)
+
+    save_state(history, last_error="")
+    if has_receiving:
+        threading.Timer(3.0, TRIGGER_EVENT.set).start()
+
+
+def dbus_watcher():
+    match = "type=\x27signal\x27,interface=\x27org.freedesktop.ModemManager1.Modem.Messaging\x27,member=\x27Added\x27"
+    cmd = ["dbus-monitor", "--system", match]
+    while RUNNING:
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+            log("D-Bus Messaging.Added watcher started")
+            for line in proc.stdout:
+                if not RUNNING:
+                    break
+                if "member=Added" in line or "/org/freedesktop/ModemManager1/SMS/" in line:
+                    TRIGGER_EVENT.set()
+        except Exception as e:
+            log(f"dbus_watcher error: {e}")
+        finally:
+            if proc and proc.poll() is None:
+                proc.terminate()
+        if RUNNING:
+            time.sleep(5)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="NX729J SMS receiver and Feishu forwarder")
+    parser.add_argument("--once", action="store_true", help="Check inbox once and exit")
+    parser.add_argument("--test", action="store_true", help="Send a test Feishu SMS card")
+    args = parser.parse_args()
+
+    if args.test:
+        ok, info = send_feishu_card(
+            "SMS Forwarder Test · NX729J",
+            "**From**: `nx-smsd self-test`\n**Status**: ModemManager D-Bus listener active.",
+            color="green",
+        )
+        print(f"test_feishu ok={ok} info={info}")
+        sys.exit(0 if ok else 1)
+
+    history = load_history()
+    if args.once:
+        process_inbox(history)
+        return
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    t = threading.Thread(target=dbus_watcher, daemon=True)
+    t.start()
+
+    log(f"nx-smsd started (poll={POLL_INTERVAL}s, delete_after_forward={DELETE_AFTER_FORWARD})")
+    while RUNNING:
+        try:
+            process_inbox(history)
+        except Exception as e:
+            log(f"process_inbox exception: {e}")
+        TRIGGER_EVENT.wait(timeout=POLL_INTERVAL)
+        TRIGGER_EVENT.clear()
+
+    log("nx-smsd stopped")
+
+
+if __name__ == "__main__":
+    main()

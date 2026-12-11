@@ -1,0 +1,14 @@
+[Unit]
+Description=RedMagic 8 Pro Real-Time SMS Receiver & Webhook Forwarder
+After=network-online.target ModemManager.service
+Wants=ModemManager.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/nx-smsd.conf
+ExecStart=/usr/bin/python3 -u /usr/local/sbin/nx-smsd
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
