@@ -1,0 +1,9 @@
+[Unit]
+Description=RedMagic 8 Pro Web Control Panel On-Demand Socket (:8089)
+
+[Socket]
+ListenStream=0.0.0.0:8089
+ReusePort=true
+
+[Install]
+WantedBy=sockets.target

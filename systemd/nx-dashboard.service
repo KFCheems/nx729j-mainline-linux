@@ -1,0 +1,10 @@
+[Unit]
+Description=RedMagic 8 Pro Real-Time Web Control Panel (On-Demand :8089)
+Requires=nx-dashboard.socket
+After=network.target nx729j-serverd.service
+
+[Service]
+Environment=NX_DASHBOARD_PORT=8089
+Environment=NX_DASHBOARD_IDLE_SEC=180
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/sbin/nx-dashboard

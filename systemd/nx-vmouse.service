@@ -5,7 +5,7 @@ PartOf=nx-desktop.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 -u /usr/local/sbin/nx-vmouse
+ExecStart=/usr/local/sbin/nx-vmouse
 Restart=on-failure
 RestartSec=1
 

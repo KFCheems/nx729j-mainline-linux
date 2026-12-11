@@ -1,0 +1,12 @@
+[Unit]
+Description=RedMagic 8 Pro Physical Game Switch Daemon (TLMM GPIO 17/85)
+After=nx729j-serverd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/nx-gamesw
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

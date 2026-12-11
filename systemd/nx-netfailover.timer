@@ -1,0 +1,11 @@
+[Unit]
+Description=Run nx-netfailover every 20s (0 MB idle)
+
+[Timer]
+OnBootSec=10s
+OnUnitActiveSec=20s
+AccuracySec=2s
+Unit=nx-netfailover.service
+
+[Install]
+WantedBy=timers.target
