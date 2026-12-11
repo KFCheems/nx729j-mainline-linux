@@ -794,8 +794,8 @@
 
 		spi-max-frequency = <1000000>;
 
-		touchscreen-size-x = <1116>;
-		touchscreen-size-y = <2480>;
+		touchscreen-size-x = <17856>;
+		touchscreen-size-y = <39680>;
 
 		pinctrl-names = "default";
 		pinctrl-0 = <&ts_irq>, <&ts_reset>;
