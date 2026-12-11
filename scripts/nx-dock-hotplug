@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+DP_STATUS=$(cat /sys/class/drm/card1-DP-1/status 2>/dev/null || echo disconnected)
+STATE_FILE="/run/nx-dock.state"
+PREV=$(cat "$STATE_FILE" 2>/dev/null || echo disconnected)
+[ "$DP_STATUS" = "$PREV" ] && exit 0
+echo "$DP_STATUS" > "$STATE_FILE"
+
+if [ "$DP_STATUS" = "connected" ]; then
+  /usr/local/bin/nx-feedback dock-in >/dev/null 2>&1 &
+  systemctl start nx-desktop.service >/dev/null 2>&1 || true
+else
+  /usr/local/bin/nx-feedback dock-out >/dev/null 2>&1 &
+  # If red switch is DOWN (normal/server mode), return to silent OLED-off server mode
+  MODE=$(python3 -c 'import json; print(json.load(open("/run/nx729j-gamesw.json")).get("mode","normal"))' 2>/dev/null || echo normal)
+  if [ "$MODE" = "normal" ]; then
+    systemctl stop nx-desktop.service >/dev/null 2>&1 || true
+    /usr/local/bin/nx-display off >/dev/null 2>&1 || true
+  fi
+fi

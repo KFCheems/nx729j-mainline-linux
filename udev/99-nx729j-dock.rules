@@ -1,0 +1,1 @@
+ACTION=="change", SUBSYSTEM=="drm", KERNEL=="card1", RUN+="/bin/bash -c '/usr/local/sbin/nx-dock-hotplug &'"

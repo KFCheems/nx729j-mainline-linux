@@ -1,0 +1,23 @@
+[Unit]
+Description=RedMagic 8 Pro (NX729J) Native Wayland Desktop (labwc)
+After=seatd.service systemd-user-sessions.service
+
+[Service]
+Type=simple
+User=ai
+Group=ai
+SupplementaryGroups=video render input
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=XDG_SESSION_TYPE=wayland
+Environment=XDG_CURRENT_DESKTOP=wlroots
+Environment=LIBSEAT_BACKEND=seatd
+Environment=WLR_DRM_DEVICES=/dev/dri/card1
+Environment=WLR_NO_HARDWARE_CURSORS=1
+Environment=MOZ_ENABLE_WAYLAND=1
+ExecStartPre=+/bin/bash -c 'mkdir -p /run/user/1000 && chown ai:ai /run/user/1000 && chmod 700 /run/user/1000 && /usr/local/bin/nx-display on 1400 >/dev/null 2>&1 || true'
+ExecStart=/usr/bin/labwc
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

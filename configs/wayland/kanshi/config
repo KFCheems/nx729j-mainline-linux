@@ -1,0 +1,8 @@
+profile docked {
+    output DP-1 enable
+    output DSI-1 disable
+}
+
+profile handheld {
+    output DSI-1 enable scale 2.0 transform 90
+}

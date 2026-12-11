@@ -1,0 +1,44 @@
+{
+  "layer": "top",
+  "position": "top",
+  "height": 34,
+  "modules-left": ["custom/nx", "wlr/taskbar"],
+  "modules-center": ["clock"],
+  "modules-right": ["cpu", "memory", "battery", "network", "custom/term"],
+  "custom/nx": {
+    "format": "🔴 NX729J",
+    "on-click": "wofi --show drun",
+    "tooltip": false
+  },
+  "wlr/taskbar": {
+    "format": "{title:.18}",
+    "on-click": "activate",
+    "on-click-middle": "close"
+  },
+  "clock": {
+    "format": "{:%m-%d %H:%M}",
+    "tooltip-format": "{:%Y-%m-%d %A}"
+  },
+  "cpu": {
+    "format": "CPU {usage}%",
+    "interval": 3
+  },
+  "memory": {
+    "format": "RAM {percentage}%",
+    "interval": 5
+  },
+  "battery": {
+    "format": "BAT {capacity}%",
+    "interval": 15
+  },
+  "network": {
+    "format-wifi": "WiFi {essid}",
+    "format-ethernet": "ETH {ifname}",
+    "format-disconnected": "Offline"
+  },
+  "custom/term": {
+    "format": " >_ ",
+    "on-click": "foot",
+    "tooltip": false
+  }
+}

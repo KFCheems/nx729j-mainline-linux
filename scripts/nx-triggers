@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""RedMagic 8 Pro (NX729J) Dual Capacitive Shoulder Triggers (AW9620x SAR) probe/status."""
+import ctypes, fcntl, glob, json, os, sys
+
+I2C_RDWR = 0x0707
+I2C_M_RD = 0x0001
+
+class i2c_msg(ctypes.Structure):
+    _fields_ = [("addr", ctypes.c_uint16), ("flags", ctypes.c_uint16),
+                ("len", ctypes.c_uint16), ("buf", ctypes.POINTER(ctypes.c_uint8))]
+
+class i2c_rdwr_ioctl_data(ctypes.Structure):
+    _fields_ = [("msgs", ctypes.POINTER(i2c_msg)), ("nmsgs", ctypes.c_uint32)]
+
+def read_reg16(fd, addr, reg16, nbytes=4):
+    wbuf = (ctypes.c_uint8 * 2)((reg16 >> 8) & 0xff, reg16 & 0xff)
+    rbuf = (ctypes.c_uint8 * nbytes)()
+    msgs = (i2c_msg * 2)(
+        i2c_msg(addr, 0, 2, wbuf),
+        i2c_msg(addr, I2C_M_RD, nbytes, rbuf),
+    )
+    fcntl.ioctl(fd, I2C_RDWR, i2c_rdwr_ioctl_data(msgs, 2))
+    return bytes(rbuf)
+
+def probe():
+    out = {}
+    for p in sorted(glob.glob("/sys/bus/i2c/devices/i2c-*")):
+        bus = int(os.path.basename(p).split("-")[1])
+        dev = os.path.realpath(p + "/device")
+        if "880000.i2c" in dev:
+            key, addr, irq_gpio = "left", 0x12, 62
+        elif "98c000.i2c" in dev:
+            key, addr, irq_gpio = "right", 0x13, 63
+        else:
+            continue
+        try:
+            fd = os.open(f"/dev/i2c-{bus}", os.O_RDWR)
+            chip_id = read_reg16(fd, addr, 0x0000, 4).hex()
+            os.close(fd)
+            out[key] = {"bus": f"i2c-{bus}", "addr": f"0x{addr:02x}", "irq_gpio": irq_gpio, "chip_id": chip_id, "online": True}
+        except OSError as e:
+            out[key] = {"bus": f"i2c-{bus}", "addr": f"0x{addr:02x}", "irq_gpio": irq_gpio, "online": False, "error": str(e)}
+    return out
+
+if __name__ == "__main__":
+    print(json.dumps(probe(), indent=2))

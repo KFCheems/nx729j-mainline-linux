@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""RedMagic 8 Pro (NX729J) Coordinated Dual-LRA Haptic + AW22127 RGB Feedback."""
+import fcntl, os, subprocess, sys, threading, time
+
+LOCK_FILE = "/run/nx-feedback.lock"
+RGB_STATE = "/run/nx-rgb.state"
+
+
+def read_rgb_state():
+    try:
+        s = open(RGB_STATE, encoding="utf-8").read().strip()
+        return s if s else "auto"
+    except Exception:
+        return "auto"
+
+
+def set_rgb(color):
+    subprocess.run(["/usr/local/bin/nx-rgb", color], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def flash_rgb(color, times=2, on_s=0.14, off_s=0.10):
+    prev = read_rgb_state()
+    try:
+        for _ in range(times):
+            set_rgb(color)
+            time.sleep(on_s)
+            set_rgb("off")
+            time.sleep(off_s)
+    finally:
+        set_rgb(prev if prev in ("off", "red", "green", "blue", "cyan", "yellow", "amber", "purple", "white", "max", "auto") else "auto")
+
+
+def play_haptic(pattern):
+    subprocess.run(["/usr/local/bin/nx-haptic", "pattern", pattern], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def main():
+    event = sys.argv[1] if len(sys.argv) > 1 else "click"
+    events = {
+        "sms":      ("cyan",   2, 0.14, 0.09, "sms"),
+        "otp":      ("purple", 3, 0.11, 0.07, "otp"),
+        "call":     ("amber",  3, 0.20, 0.14, "call"),
+        "dock-in":  ("blue",   2, 0.15, 0.08, "dock"),
+        "dock-out": (None,     0, 0.0,  0.0,  "click"),
+        "click":    (None,     0, 0.0,  0.0,  "click"),
+    }
+    color, times, on_s, off_s, pat = events.get(event, (None, 0, 0.0, 0.0, "click"))
+
+    with open(LOCK_FILE, "w") as lf:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        threads = [threading.Thread(target=play_haptic, args=(pat,))]
+        if color and times > 0:
+            threads.append(threading.Thread(target=flash_rgb, args=(color, times, on_s, off_s)))
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+
+if __name__ == "__main__":
+    main()

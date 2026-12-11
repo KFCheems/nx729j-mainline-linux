@@ -239,6 +239,16 @@
 		regulator-boot-on;
 	};
 
+	ts_vddio: ts-vddio-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "ts_vddio";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&tlmm 59 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+	};
+
 	wcd938x: audio-codec {
 		compatible = "qcom,wcd9385-codec";
 
@@ -763,7 +773,36 @@
 	};
 };
 
-/* I2C Master Hub & SE8 for RedMagic USB-C SBU mux (FSA4480), dual linear haptics (AW86927), shoulder triggers (AW9620x), and speaker amps (TFA98xx) */
+/* SPI4 + GPI DMA1 for Goodix GT9916 touchscreen (1116x2480) */
+&gpi_dma1 {
+	status = "okay";
+};
+
+&spi4 {
+	status = "okay";
+
+	touchscreen@0 {
+		compatible = "goodix,gt9916";
+		reg = <0>;
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <25 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&tlmm 24 GPIO_ACTIVE_LOW>;
+
+		avdd-supply = <&vreg_l14b_3p2>;
+		vddio-supply = <&ts_vddio>;
+
+		spi-max-frequency = <1000000>;
+
+		touchscreen-size-x = <1116>;
+		touchscreen-size-y = <2480>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&ts_irq>, <&ts_reset>;
+	};
+};
+
+/* I2C Master Hub & SE8 for RedMagic dual linear haptics (AW86927), shoulder triggers (AW9620x), and speaker amps (TFA98xx) */
 &gpi_dma2 {
 	status = "okay";
 };
@@ -1022,6 +1061,20 @@
 		function = "mdp_vsync";
 		drive-strength = <2>;
 		bias-pull-down;
+	};
+
+	ts_irq: ts-irq-state {
+		pins = "gpio25";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-up;
+	};
+
+	ts_reset: ts-reset-state {
+		pins = "gpio24";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-up;
 	};
 
 	/* Keep Awinic AW22127 RGB Fan LED MCU (i2c0 @ 0x6a) out of reset */

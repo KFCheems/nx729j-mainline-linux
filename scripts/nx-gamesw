@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""
+nx-gamesw: Physical Red Game Switch Dual-Mode Daemon for RedMagic 8 Pro (NX729J)
+Reads TLMM (f100000.pinctrl) GPIO 17 & GPIO 85:
+  - UP   (17=inactive, 85=active) -> Interactive Desktop Mode: OLED on, labwc desktop, RGB cyan, dual-LRA switch-up
+  - DOWN (17=active, 85=inactive) -> Silent Server Mode: stop desktop (unless DP-1 docked), OLED hardware off, fan auto, RGB auto, dual-LRA switch-down
+Parses gpiomon -F "%o %e" directly so gpioget never collides with gpiomon.
+"""
+import json
+import os
+import signal
+import subprocess
+import time
+
+RUN_FILE = "/run/nx729j-gamesw.json"
+RUNNING = True
+
+
+def log(msg):
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
+
+
+def handle_sig(_s, _f):
+    global RUNNING
+    RUNNING = False
+
+
+def find_tlmm_chip():
+    out = subprocess.check_output(["gpiodetect"], text=True, timeout=5)
+    for line in out.splitlines():
+        if "f100000.pinctrl" in line:
+            return line.split()[0]
+    return "gpiochip9"
+
+
+def read_initial_switch(chip):
+    out = subprocess.check_output(["gpioget", "-c", chip, "17", "85"], text=True, timeout=5)
+    g17 = '"17"=active' in out
+    g85 = '"85"=active' in out
+    mode = "turbo" if (g85 and not g17) else "normal"
+    return mode, g17, g85
+
+
+def is_dp_connected():
+    try:
+        return open("/sys/class/drm/card1-DP-1/status").read().strip() == "connected"
+    except Exception:
+        return False
+
+
+def write_state(mode, g17, g85):
+    try:
+        tmp = RUN_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({
+                "mode": mode,
+                "profile": "interactive-desktop" if mode == "turbo" else "silent-server",
+                "gpio17": g17,
+                "gpio85": g85,
+                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }, f, indent=2)
+        os.replace(tmp, RUN_FILE)
+    except Exception:
+        pass
+
+
+def apply_mode(mode):
+    if mode == "turbo":
+        log("Red switch UP -> INTERACTIVE DESKTOP (OLED on, labwc, RGB cyan, haptic switch-up)")
+        subprocess.Popen(["/usr/local/bin/nx-haptic", "pattern", "switch-up"])
+        subprocess.run(["/usr/local/bin/nx-rgb", "cyan"], check=False)
+        subprocess.run(["/usr/local/bin/nx-display", "on", "1400"], check=False)
+        subprocess.run(["systemctl", "start", "nx-desktop.service"], check=False)
+    else:
+        log("Red switch DOWN -> SILENT SERVER (OLED off, fan auto, RGB auto, haptic switch-down)")
+        subprocess.Popen(["/usr/local/bin/nx-haptic", "pattern", "switch-down"])
+        if not is_dp_connected():
+            subprocess.run(["systemctl", "stop", "nx-desktop.service"], check=False)
+            subprocess.run(["/usr/local/bin/nx-display", "off"], check=False)
+        subprocess.run(["/usr/local/bin/nx-fan", "auto"], check=False)
+        subprocess.run(["/usr/local/bin/nx-rgb", "auto"], check=False)
+
+
+def main():
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+    chip = find_tlmm_chip()
+    last_mode, g17, g85 = read_initial_switch(chip)
+    write_state(last_mode, g17, g85)
+    log(f"nx-gamesw started on {chip} (initial mode={last_mode}, gpio17={g17}, gpio85={g85})")
+
+    while RUNNING:
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                ["gpiomon", "-c", chip, "-p", "50ms", "-F", "%o %e", "17", "85"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+            for line in proc.stdout:
+                if not RUNNING:
+                    break
+                parts = line.strip().split()
+                if len(parts) < 2:
+                    continue
+                offset, edge = parts[0], parts[1].lower()
+                is_high = ("rising" in edge) or (edge == "1")
+                if offset == "17":
+                    g17 = is_high
+                elif offset == "85":
+                    g85 = is_high
+                else:
+                    continue
+                # Determine mode cleanly: 85 rising or 17 falling -> turbo; 17 rising or 85 falling -> normal
+                if g85 and not g17:
+                    mode = "turbo"
+                elif g17 and not g85:
+                    mode = "normal"
+                else:
+                    continue
+                if mode != last_mode:
+                    last_mode = mode
+                    write_state(mode, g17, g85)
+                    apply_mode(mode)
+        except Exception as e:
+            log(f"gpiomon error: {e}")
+        finally:
+            if proc and proc.poll() is None:
+                proc.terminate()
+        if RUNNING:
+            time.sleep(2)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# RedMagic 8 Pro (NX729J) Native Wayland Desktop & Anker Dock Controller
+set -euo pipefail
+CMD="${1:-status}"
+
+case "$CMD" in
+  start)
+    systemctl start nx-desktop.service
+    echo "DESKTOP_STARTED"
+    ;;
+  stop)
+    systemctl stop nx-desktop.service
+    /usr/local/bin/nx-display off >/dev/null 2>&1 || true
+    echo "DESKTOP_STOPPED_OLED_OFF"
+    ;;
+  restart)
+    systemctl restart nx-desktop.service
+    echo "DESKTOP_RESTARTED"
+    ;;
+  status)
+    echo "service=$(systemctl is-active nx-desktop.service 2>/dev/null || true)"
+    echo "seatd=$(systemctl is-active seatd.service 2>/dev/null || true)"
+    echo "dsi_status=$(cat /sys/class/drm/card1-DSI-1/status 2>/dev/null || echo unknown)"
+    echo "dp_status=$(cat /sys/class/drm/card1-DP-1/status 2>/dev/null || echo unknown)"
+    echo "typec_data=$(cat /sys/class/typec/port0/data_role 2>/dev/null || echo unknown)"
+    echo "typec_power=$(cat /sys/class/typec/port0/power_role 2>/dev/null || echo unknown)"
+    if [ -S /run/user/1000/wayland-0 ]; then
+      echo "wayland_socket=/run/user/1000/wayland-0"
+      sudo -u ai XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-0 wlr-randr 2>/dev/null | grep -E "^[A-Z]|Enabled:|Position:|Scale:|current" || true
+    fi
+    ;;
+  rotate)
+    DEG="${2:-90}"
+    SCALE="${3:-2.0}"
+    [ "$DEG" = "0" ] || [ "$DEG" = "normal" ] && { DEG="normal"; SCALE="${3:-2.5}"; }
+    sudo -u ai XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-0 wlr-randr --output DSI-1 --transform "$DEG" --scale "$SCALE"
+    echo "ROTATED DSI-1 -> transform=$DEG scale=$SCALE"
+    ;;
+  dp-switch)
+    # Toggle stock nubia_usb_switch_dp_gpio_ctrl (TLMM GPIO 90 en, GPIO 91 mode)
+    ACTION="${2:-status}"
+    CHIP=$(gpiodetect | awk '/f100000.pinctrl/{print $1}')
+    case "$ACTION" in
+      on)
+        pkill -f "gpioset.*90=" 2>/dev/null || true
+        nohup gpioset -c "$CHIP" 90=1 91=1 >/dev/null 2>&1 &
+        sleep 0.3
+        echo "DP_SWITCH_ON (GPIO90=1, GPIO91=1)"
+        ;;
+      off)
+        pkill -f "gpioset.*90=" 2>/dev/null || true
+        echo "DP_SWITCH_RELEASED"
+        ;;
+      *)
+        gpioget -c "$CHIP" 90 91
+        ;;
+    esac
+    ;;
+  *)
+    echo "Usage: nx-desktop {start|stop|restart|status|dp-switch [on|off|status]}" >&2
+    exit 1
+    ;;
+esac

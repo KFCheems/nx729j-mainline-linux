@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_menu>
+  <menu id="root-menu" label="NX729J Desktop">
+    <item label="Terminal (foot)">
+      <action name="Execute" command="foot" />
+    </item>
+    <item label="App Launcher (wofi)">
+      <action name="Execute" command="wofi --show drun" />
+    </item>
+    <item label="System Status">
+      <action name="Execute" command="foot -H nx-status" />
+    </item>
+    <item label="Reconfigure Desktop">
+      <action name="Reconfigure" />
+    </item>
+    <item label="Exit to Silent Server Mode">
+      <action name="Execute" command="sudo /usr/local/bin/nx-desktop stop" />
+    </item>
+  </menu>
+</openbox_menu>
