@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# RedMagic 8 Pro (NX729J) Native BOE RM692H0 MIPI-DSI OLED & Backlight Control
+set -euo pipefail
+BL="/sys/class/backlight/ae94000.dsi.0"
+FB="/sys/class/graphics/fb0/blank"
+CMD="${1:-status}"
+
+case "$CMD" in
+  status)
+    echo "dsi_status=$(cat /sys/class/drm/card1-DSI-1/status 2>/dev/null || echo unknown)"
+    echo "dsi_enabled=$(cat /sys/class/drm/card1-DSI-1/enabled 2>/dev/null || echo unknown)"
+    echo "dp_status=$(cat /sys/class/drm/card1-DP-1/status 2>/dev/null || echo unknown)"
+    echo "brightness=$(cat "$BL/brightness" 2>/dev/null || echo -1)/$(cat "$BL/max_brightness" 2>/dev/null || echo -1)"
+    echo "fb_blank=$(cat "$FB" 2>/dev/null || echo -1)"
+    ;;
+  off)
+    echo 0 > "$BL/brightness" 2>/dev/null || true
+    echo 4 > "$FB"
+    echo "DISPLAY_OFF_OK"
+    ;;
+  on)
+    echo 0 > "$FB"
+    echo "${2:-1024}" > "$BL/brightness" 2>/dev/null || true
+    echo "DISPLAY_ON_OK"
+    ;;
+  brightness)
+    VAL="${2:?usage: nx-display brightness <0-3515>}"
+    echo "$VAL" > "$BL/brightness"
+    echo "BRIGHTNESS_SET=$VAL"
+    ;;
+  *)
+    echo "Usage: nx-display {status|off|on [brightness]|brightness <0-3515>}" >&2
+    exit 1
+    ;;
+esac

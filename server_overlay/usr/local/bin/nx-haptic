@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""RedMagic 8 Pro (NX729J) Dual Linear Haptics (AW86927) CLI controller."""
+import fcntl, glob, os, struct, sys, time
+
+EVIOCSFF = 0x40304580
+EVIOCRMFF = 0x40044581
+FF_RUMBLE = 0x50
+EV_FF = 0x15
+
+def find_motors():
+    motors = {}
+    for ev in sorted(glob.glob("/dev/input/event*")):
+        base = os.path.basename(ev)
+        sys_dev = f"/sys/class/input/{base}/device"
+        name_p = f"{sys_dev}/name"
+        if not os.path.exists(name_p):
+            continue
+        if "aw86927" not in open(name_p).read():
+            continue
+        real = os.path.realpath(sys_dev)
+        if "990000.i2c" in real:
+            motors["right"] = ev
+        elif "994000.i2c" in real:
+            motors["left"] = ev
+    return motors
+
+def pulse(ev_path, duration_ms=80, strength=70):
+    mag = max(0, min(0xFFFF, int(strength * 0xFFFF / 100)))
+    fd = os.open(ev_path, os.O_RDWR)
+    try:
+        buf = bytearray(struct.pack("<HhHHHHH2xHH28x", FF_RUMBLE, -1, 0, 0, 0, duration_ms, 0, mag, mag))
+        fcntl.ioctl(fd, EVIOCSFF, buf)
+        eff_id = struct.unpack_from("<h", buf, 2)[0]
+        os.write(fd, struct.pack("<qqHHi", 0, 0, EV_FF, eff_id, 1))
+        time.sleep(duration_ms / 1000.0 + 0.04)
+        fcntl.ioctl(fd, EVIOCRMFF, eff_id)
+    finally:
+        os.close(fd)
+
+def main():
+    motors = find_motors()
+    if len(sys.argv) > 1 and sys.argv[1] == "status":
+        print(motors)
+        return
+    side = sys.argv[1] if len(sys.argv) > 1 else "both"
+    dur = int(sys.argv[2]) if len(sys.argv) > 2 else 80
+    strength = int(sys.argv[3]) if len(sys.argv) > 3 else 70
+    targets = list(motors.items()) if side == "both" else [(side, motors.get(side))]
+    for name, path in targets:
+        if path:
+            pulse(path, dur, strength)
+            print(f"OK: {name} ({path}) {dur}ms @ {strength}%")
+
+if __name__ == "__main__":
+    main()

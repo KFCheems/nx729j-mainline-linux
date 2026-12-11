@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""
+nx-gamesw: Physical Red Game Switch daemon for RedMagic 8 Pro (NX729J)
+Reads TLMM (f100000.pinctrl) GPIO 17 (active-high) & GPIO 85 (active-high):
+  - Normal/Quiet Server Mode (17=active, 85=inactive): fan auto, RGB auto
+  - Performance/Turbo Mode   (17=inactive, 85=active): fan max (24k RPM), RGB red
+Writes live state to /run/nx729j-gamesw.json
+"""
+import json
+import os
+import re
+import signal
+import subprocess
+import time
+
+RUN_FILE = "/run/nx729j-gamesw.json"
+RUNNING = True
+
+
+def log(msg):
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
+
+
+def handle_sig(_s, _f):
+    global RUNNING
+    RUNNING = False
+
+
+def find_tlmm_chip():
+    out = subprocess.check_output(["gpiodetect"], text=True, timeout=5)
+    for line in out.splitlines():
+        if "f100000.pinctrl" in line:
+            return line.split()[0]
+    return "gpiochip9"
+
+
+def read_switch(chip):
+    out = subprocess.check_output(["gpioget", "-c", chip, "17", "85"], text=True, timeout=5)
+    g17 = '"17"=active' in out
+    g85 = '"85"=active' in out
+    # Physical slide switch: 17=active & 85=inactive is default/down; 85=active & 17=inactive is turbo/up
+    mode = "turbo" if (g85 and not g17) else "normal"
+    return mode, g17, g85
+
+
+def write_state(mode, g17, g85):
+    try:
+        tmp = RUN_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({
+                "mode": mode,
+                "gpio17": g17,
+                "gpio85": g85,
+                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }, f, indent=2)
+        os.replace(tmp, RUN_FILE)
+    except Exception:
+        pass
+
+
+def apply_mode(mode):
+    if mode == "turbo":
+        log("Game switch -> TURBO (fan max, rgb red)")
+        subprocess.run(["/usr/local/bin/nx-fan", "max"], check=False)
+        subprocess.run(["/usr/local/bin/nx-rgb", "red"], check=False)
+    else:
+        log("Game switch -> NORMAL (fan auto, rgb auto)")
+        subprocess.run(["/usr/local/bin/nx-fan", "auto"], check=False)
+        subprocess.run(["/usr/local/bin/nx-rgb", "auto"], check=False)
+
+
+def main():
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+    chip = find_tlmm_chip()
+    last_mode, g17, g85 = read_switch(chip)
+    write_state(last_mode, g17, g85)
+    log(f"nx-gamesw started on {chip} (initial mode={last_mode}, gpio17={g17}, gpio85={g85})")
+
+    while RUNNING:
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                ["gpiomon", "-c", chip, "-p", "50ms", "17", "85"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+            for _line in proc.stdout:
+                if not RUNNING:
+                    break
+                time.sleep(0.08)
+                try:
+                    mode, g17, g85 = read_switch(chip)
+                except Exception:
+                    continue
+                if mode != last_mode:
+                    last_mode = mode
+                    write_state(mode, g17, g85)
+                    apply_mode(mode)
+        except Exception as e:
+            log(f"gpiomon error: {e}")
+        finally:
+            if proc and proc.poll() is None:
+                proc.terminate()
+        if RUNNING:
+            time.sleep(2)
+
+
+if __name__ == "__main__":
+    main()
