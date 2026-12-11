@@ -16,7 +16,7 @@
       <action name="Execute" command="foot" />
     </keybind>
     <keybind key="W-d">
-      <action name="Execute" command="wofi --show drun" />
+      <action name="Execute" command="bash -c 'pkill -x wofi || wofi --show drun'" />
     </keybind>
     <keybind key="W-q">
       <action name="Close" />

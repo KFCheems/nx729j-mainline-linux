@@ -1,0 +1,12 @@
+show=drun
+single_click=true
+insensitive=true
+allow_images=true
+image_size=24
+width=460
+height=360
+location=top_left
+xoffset=8
+yoffset=8
+prompt=搜索应用...
+no_actions=true

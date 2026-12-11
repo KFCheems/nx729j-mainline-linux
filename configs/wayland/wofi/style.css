@@ -1,0 +1,24 @@
+window {
+  background-color: rgba(14, 17, 23, 0.96);
+  border: 1px solid #30363d;
+  border-radius: 10px;
+  font-family: "DejaVu Sans", sans-serif;
+  font-size: 14px;
+  color: #e6edf3;
+}
+#input {
+  margin: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid #30363d;
+  background-color: #161b22;
+  color: #e6edf3;
+}
+#entry {
+  padding: 6px 10px;
+  border-radius: 6px;
+}
+#entry:selected {
+  background-color: #21262d;
+  color: #58a6ff;
+}

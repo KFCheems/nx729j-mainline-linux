@@ -7,7 +7,7 @@
   "modules-right": ["cpu", "memory", "battery", "network", "custom/term"],
   "custom/nx": {
     "format": "🔴 NX729J",
-    "on-click": "wofi --show drun",
+    "on-click": "bash -c 'pkill -x wofi || wofi --show drun'",
     "tooltip": false
   },
   "wlr/taskbar": {

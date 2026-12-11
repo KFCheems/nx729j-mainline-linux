@@ -5,7 +5,7 @@
       <action name="Execute" command="foot" />
     </item>
     <item label="App Launcher (wofi)">
-      <action name="Execute" command="wofi --show drun" />
+      <action name="Execute" command="bash -c 'pkill -x wofi || wofi --show drun'" />
     </item>
     <item label="System Status">
       <action name="Execute" command="foot -H nx-status" />
