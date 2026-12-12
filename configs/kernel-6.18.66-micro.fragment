@@ -1,0 +1,24 @@
+# RedMagic 8 Pro (NX729J / SM8550) Linux 6.18.66 Dedicated Micro-Kernel Fragment
+# Built with Clang + LLD (LLVM=1)
+
+# ThinLTO whole-program optimization
+CONFIG_LTO_CLANG_THIN=y
+
+# Multi-Gen LRU (MGLRU) active by default
+CONFIG_LRU_GEN=y
+CONFIG_LRU_GEN_ENABLED=y
+
+# Built-in BBR + FQ pacing (no external .ko loading needed)
+CONFIG_TCP_CONG_BBR=y
+CONFIG_DEFAULT_BBR=y
+CONFIG_NET_SCH_FQ=y
+CONFIG_NET_SCH_FQ_CODEL=y
+CONFIG_DEFAULT_FQ=y
+
+# Strip debug/tracing/audit overhead
+CONFIG_DEBUG_INFO_NONE=y
+# CONFIG_AUDIT is not set
+# CONFIG_AUDITSYSCALL is not set
+# CONFIG_KPROBES is not set
+# CONFIG_FTRACE is not set
+# CONFIG_FUNCTION_TRACER is not set

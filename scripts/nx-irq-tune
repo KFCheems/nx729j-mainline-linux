@@ -1,0 +1,11 @@
+#!/bin/sh
+pin_irq() {
+  pat="$1"; mask="$2"
+  for irq in $(awk -v p="$pat" '$0 ~ p {sub(":", "", $1); print $1}' /proc/interrupts); do
+    [ -w "/proc/irq/$irq/smp_affinity" ] && echo "$mask" > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+  done
+}
+pin_irq "ufshcd"        "2"   # CPU1
+pin_irq "ipa$"          "4"   # CPU2
+pin_irq "goodix-berlin" "8"   # CPU3
+pin_irq "mhi"           "30"  # CPU4-5

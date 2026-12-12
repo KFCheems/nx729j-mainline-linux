@@ -1,0 +1,11 @@
+[Unit]
+Description=SM8550 Hardware IRQ Affinity Tuning (UFS/IPA/Touch/Wi-Fi)
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/nx-irq-tune
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

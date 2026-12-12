@@ -1,8 +1,13 @@
 /*
- * nx-gamesw.c - Ultra-lightweight (<500KB RSS, zero child-process) Physical Red Game Switch Daemon
+ * nx-gamesw.c - Ultra-lightweight (<1.5MB RSS) Physical Red Game Switch Daemon
  * Reads SM8550 TLMM (f100000.pinctrl) GPIO 17 & GPIO 85 directly via Linux GPIO v2 ioctl:
- *   - UP   (17=0, 85=1) -> Interactive Desktop Mode: OLED on, labwc desktop, RGB cyan, haptic switch-up
- *   - DOWN (17=1, 85=0) -> Silent Server Mode: stop desktop (unless DP-1 docked), OLED off, fan/RGB auto
+ *   - UP   (17=0, 85=1) -> Interactive Desktop / Performance Mode:
+ *       Online all 8 cores (incl. Cortex-X3 CPU7), unlock X3 max freq, fast schedutil,
+ *       OLED on, labwc desktop, RT SCHED_FIFO priority + big-core pinning for nx-vmouse/labwc
+ *   - DOWN (17=1, 85=0) -> Silent Server Mode:
+ *       Stop desktop (unless DP-1 docked), OLED off, offline CPU6 & Cortex-X3 CPU7
+ *       (leaving 3x A510 + 3x mid cores = 6 cores, eliminating prime-core leakage),
+ *       calm schedutil, fan/RGB auto
  *
  * Build: gcc -O2 -Wall -Wextra -o nx-gamesw nx-gamesw.c
  */
@@ -43,6 +48,26 @@ static void log_msg(const char *msg) {
     fflush(stdout);
 }
 
+static void write_sysfs(const char *path, const char *val) {
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) return;
+    ssize_t r = write(fd, val, strlen(val));
+    (void)r;
+    close(fd);
+}
+
+static void read_sysfs(const char *path, char *buf, size_t sz) {
+    buf[0] = '\0';
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return;
+    ssize_t n = read(fd, buf, sz - 1);
+    close(fd);
+    if (n > 0) {
+        buf[n] = '\0';
+        while (n > 0 && (buf[n-1] == '\n' || buf[n-1] == '\r' || buf[n-1] == ' ')) buf[--n] = '\0';
+    }
+}
+
 static bool find_tlmm_chip(char *out, size_t sz) {
     DIR *d = opendir("/dev");
     if (!d) return false;
@@ -70,13 +95,8 @@ static bool find_tlmm_chip(char *out, size_t sz) {
 }
 
 static bool is_dp_connected(void) {
-    int fd = open("/sys/class/drm/card1-DP-1/status", O_RDONLY);
-    if (fd < 0) return false;
     char buf[32];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return false;
-    buf[n] = '\0';
+    read_sysfs("/sys/class/drm/card1-DP-1/status", buf, sizeof(buf));
     return strncmp(buf, "connected", 9) == 0;
 }
 
@@ -97,22 +117,65 @@ static void run_cmd(const char *a0, const char *a1, const char *a2, bool bg) {
     }
 }
 
+static void tune_desktop_rt_bg(void) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        execl("/bin/sh", "sh", "-c",
+              "sleep 1.5; "
+              "VP=$(pgrep -x nx-vmouse | head -n1); "
+              "if [ -n \"$VP\" ]; then taskset -cp 3-6 \"$VP\"; chrt -f -p 20 \"$VP\"; fi; "
+              "LP=$(pgrep -x labwc | head -n1); "
+              "if [ -n \"$LP\" ]; then taskset -cp 3-7 \"$LP\"; renice -n -10 -p \"$LP\"; fi",
+              (char *)NULL);
+        _exit(0);
+    }
+}
+
+static void apply_cpu_profile(bool turbo) {
+    if (turbo) {
+        write_sysfs("/sys/devices/system/cpu/cpu6/online", "1");
+        write_sysfs("/sys/devices/system/cpu/cpu7/online", "1");
+        char hwmax[32];
+        read_sysfs("/sys/devices/system/cpu/cpufreq/policy7/cpuinfo_max_freq", hwmax, sizeof(hwmax));
+        if (hwmax[0])
+            write_sysfs("/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq", hwmax);
+        write_sysfs("/sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us", "500");
+        write_sysfs("/sys/devices/system/cpu/cpufreq/policy3/schedutil/rate_limit_us", "500");
+        write_sysfs("/sys/devices/system/cpu/cpufreq/policy7/schedutil/rate_limit_us", "500");
+    } else {
+        write_sysfs("/sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us", "4000");
+        write_sysfs("/sys/devices/system/cpu/cpufreq/policy3/schedutil/rate_limit_us", "4000");
+        write_sysfs("/sys/devices/system/cpu/cpu7/online", "0");
+        write_sysfs("/sys/devices/system/cpu/cpu6/online", "0");
+    }
+}
+
 static void write_state(const char *mode, bool g17, bool g85) {
     time_t now = time(NULL);
     struct tm tm_now;
     localtime_r(&now, &tm_now);
+    char online[32];
+    read_sysfs("/sys/devices/system/cpu/online", online, sizeof(online));
     FILE *fp = fopen(RUN_TMP, "w");
     if (!fp) return;
     fprintf(fp,
         "{\n"
         "  \"mode\": \"%s\",\n"
         "  \"profile\": \"%s\",\n"
+        "  \"cpus_online\": \"%s\",\n"
         "  \"gpio17\": %s,\n"
         "  \"gpio85\": %s,\n"
         "  \"updated_at\": \"%04d-%02d-%02d %02d:%02d:%02d\"\n"
         "}\n",
         mode,
         strcmp(mode, "turbo") == 0 ? "interactive-desktop" : "silent-server",
+        online[0] ? online : "0-7",
         g17 ? "true" : "false",
         g85 ? "true" : "false",
         tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
@@ -121,25 +184,28 @@ static void write_state(const char *mode, bool g17, bool g85) {
     rename(RUN_TMP, RUN_FILE);
 }
 
-static void apply_mode(const char *mode) {
-    /* Reap any previous background haptic children */
+static void apply_mode(const char *mode, bool g17, bool g85) {
     while (waitpid(-1, NULL, WNOHANG) > 0) {}
     if (strcmp(mode, "turbo") == 0) {
-        log_msg("Red switch UP -> INTERACTIVE DESKTOP (OLED on, labwc, RGB cyan, haptic switch-up)");
+        log_msg("Red switch UP -> INTERACTIVE DESKTOP (8 cores + X3 unlock + RT vmouse/labwc)");
+        apply_cpu_profile(true);
         run_cmd("/usr/local/bin/nx-haptic", "pattern", "switch-up", true);
         run_cmd("/usr/local/bin/nx-rgb", "cyan", NULL, false);
         run_cmd("/usr/local/bin/nx-display", "on", "1400", false);
         run_cmd("/bin/systemctl", "start", "nx-desktop.service", false);
+        tune_desktop_rt_bg();
     } else {
-        log_msg("Red switch DOWN -> SILENT SERVER (OLED off, fan auto, RGB auto, haptic switch-down)");
+        log_msg("Red switch DOWN -> SILENT SERVER (offline CPU6-7, calm schedutil, OLED off)");
         run_cmd("/usr/local/bin/nx-haptic", "pattern", "switch-down", true);
         if (!is_dp_connected()) {
             run_cmd("/bin/systemctl", "stop", "nx-desktop.service", false);
             run_cmd("/usr/local/bin/nx-display", "off", NULL, false);
         }
+        apply_cpu_profile(false);
         run_cmd("/usr/local/bin/nx-fan", "auto", NULL, false);
         run_cmd("/usr/local/bin/nx-rgb", "auto", NULL, false);
     }
+    write_state(mode, g17, g85);
 }
 
 int main(void) {
@@ -167,7 +233,7 @@ int main(void) {
                        GPIO_V2_LINE_FLAG_EDGE_FALLING;
     req.config.num_attrs = 1;
     req.config.attrs[0].attr.id = GPIO_V2_LINE_ATTR_ID_DEBOUNCE;
-    req.config.attrs[0].attr.debounce_period_us = 50000; /* 50ms hardware/kernel debounce */
+    req.config.attrs[0].attr.debounce_period_us = 50000;
     req.config.attrs[0].mask = 0x3;
 
     if (ioctl(chip_fd, GPIO_V2_GET_LINE_IOCTL, &req) < 0 || req.fd < 0) {
@@ -187,6 +253,8 @@ int main(void) {
     }
     char last_mode[16];
     snprintf(last_mode, sizeof(last_mode), "%s", (g85 && !g17) ? "turbo" : "normal");
+    apply_cpu_profile(strcmp(last_mode, "turbo") == 0);
+    if (strcmp(last_mode, "turbo") == 0) tune_desktop_rt_bg();
     write_state(last_mode, g17, g85);
 
     char msg[160];
@@ -214,8 +282,7 @@ int main(void) {
 
         if (strcmp(mode, last_mode) != 0) {
             snprintf(last_mode, sizeof(last_mode), "%s", mode);
-            write_state(mode, g17, g85);
-            apply_mode(mode);
+            apply_mode(mode, g17, g85);
         }
     }
 
