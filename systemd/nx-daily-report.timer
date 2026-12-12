@@ -1,0 +1,10 @@
+[Unit]
+Description=Run NX729J Daily Health & AI Ops Digest at 21:00
+
+[Timer]
+OnCalendar=*-*-* 21:00:00
+RandomizedDelaySec=60
+Persistent=false
+
+[Install]
+WantedBy=timers.target

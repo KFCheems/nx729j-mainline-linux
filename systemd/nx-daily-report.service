@@ -1,0 +1,7 @@
+[Unit]
+Description=NX729J Daily 24/7 Health & AI Ops Digest (Feishu)
+After=network-online.target magpie.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/nx-ops report

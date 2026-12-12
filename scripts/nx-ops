@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""
+nx-ops: Unified 24/7 Watchkeeper & Remote Host Control CLI for RedMagic 8 Pro (NX729J).
+Subcommands:
+  nx-ops status [--json]   Show full server, service, network, hardware & PC host status
+  nx-ops wake [--wait]     Send Wake-on-LAN magic packets to Fedora workstation (+ Feishu notify)
+  nx-ops report            Generate daily health & AI ops digest and push Feishu card
+"""
+import json
+import os
+import re
+import shutil
+import socket
+import sys
+import time
+import urllib.request
+
+ALERTS_FILE = "/run/nx729j-alerts.json"
+SERVERD_FILE = "/run/nx729j-serverd.json"
+NET_FILE = "/run/nx729j-net.json"
+MINIWEB_CONF = "/etc/nx-miniweb.conf"
+FEISHU_PY = "/home/ai/bin/feishu.py"
+MAGPIE_URL = "http://127.0.0.1:3425/v1/chat/completions"
+MAGPIE_MODEL = "auto/deepseek-v4.1-flash"
+KEYWORD = "NX729J"
+
+
+def load_conf():
+    cfg = {"PC_MAC": "AA:BB:CC:DD:EE:FF", "PC_IP": "192.168.1.100", "BCAST_IP": "192.168.1.255", "TS_IP": "100.64.0.10", "WEBHOOK_URL": ""}
+    try:
+        for line in open(MINIWEB_CONF, "r", encoding="utf-8"):
+            line = line.strip()
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                if k in cfg:
+                    cfg[k] = v.strip()
+            if line.startswith("TARGET=pc_ts|"):
+                parts = line.split("|")
+                if len(parts) >= 3:
+                    cfg["TS_IP"] = parts[2].strip()
+    except Exception:
+        pass
+    if not cfg["WEBHOOK_URL"]:
+        try:
+            m = re.search(r'WEBHOOK_URL\s*=\s*["\'](https://[^"\']+)["\']', open(FEISHU_PY).read())
+            if m:
+                cfg["WEBHOOK_URL"] = m.group(1)
+        except Exception:
+            pass
+    return cfg
+
+
+def send_feishu(title, md, color="blue"):
+    url = load_conf().get("WEBHOOK_URL", "")
+    if not url:
+        return False, "no webhook"
+    card = {
+        "config": {"wide_screen_mode": True},
+        "header": {"title": {"tag": "plain_text", "content": f"【{KEYWORD}】{title}"}, "template": color},
+        "elements": [
+            {"tag": "div", "text": {"tag": "lark_md", "content": md}},
+            {"tag": "note", "elements": [{"tag": "plain_text", "content": f"红魔 8 Pro (NX729J) nx-ops • {time.strftime('%Y-%m-%d %H:%M:%S')}"}]},
+        ],
+    }
+    try:
+        req = urllib.request.Request(url, data=json.dumps({"msg_type": "interactive", "card": card}).encode(), headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return True, f"HTTP {r.status}"
+    except Exception as e:
+        return False, str(e)
+
+
+def read_json(p):
+    try:
+        return json.load(open(p, "r", encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def tcp_probe(host, port, timeout=1.5):
+    try:
+        t0 = time.monotonic()
+        with socket.create_connection((host, port), timeout=timeout):
+            return True, int((time.monotonic() - t0) * 1000)
+    except Exception:
+        return False, -1
+
+
+def send_wol(mac_str, bcast_ip):
+    mac_bytes = bytes.fromhex(mac_str.replace(":", "").replace("-", ""))
+    pkt = b"\xff" * 6 + mac_bytes * 16
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    try:
+        for _ in range(3):
+            s.sendto(pkt, (bcast_ip, 9))
+            s.sendto(pkt, ("255.255.255.255", 9))
+            time.sleep(0.08)
+    finally:
+        s.close()
+
+
+def collect_status():
+    cfg = load_conf()
+    alerts = read_json(ALERTS_FILE)
+    srv = read_json(SERVERD_FILE)
+    net = read_json(NET_FILE)
+    lan_up, lan_ms = tcp_probe(cfg["PC_IP"], 22, 1.2)
+    ts_up, ts_ms = tcp_probe(cfg["TS_IP"], 22, 1.5)
+
+    mem_avail, mem_total = 0, 0
+    for line in open("/proc/meminfo"):
+        if line.startswith("MemAvailable:"):
+            mem_avail = int(line.split()[1]) // 1024
+        elif line.startswith("MemTotal:"):
+            mem_total = int(line.split()[1]) // 1024
+    du = shutil.disk_usage("/")
+    uptime_s = int(float(open("/proc/uptime").read().split()[0]))
+    charge_mode = "N/A"
+    try:
+        cb = open("/sys/class/power_supply/qcom-battmgr-bat/charge_behaviour").read().strip()
+        m = re.search(r'\[([^\]]+)\]', cb)
+        charge_mode = m.group(1) if m else cb
+    except Exception:
+        pass
+
+    svcs = alerts.get("services", {})
+    ok_cnt = sum(1 for v in svcs.values() if v == "active")
+    return {
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "uptime_hours": round(uptime_s / 3600.0, 2),
+        "healthy": alerts.get("healthy", True),
+        "active_alerts": alerts.get("active_alerts", []),
+        "services_ok": ok_cnt,
+        "services_total": len(svcs),
+        "uplink": net.get("active_uplink", "unknown"),
+        "uplink_dev": net.get("active_dev", ""),
+        "pc_online": lan_up or ts_up,
+        "pc_lan": {"ip": cfg["PC_IP"], "up": lan_up, "ms": lan_ms},
+        "pc_ts": {"ip": cfg["TS_IP"], "up": ts_up, "ms": ts_ms},
+        "cpu_temp_c": srv.get("cpu_max_temp_c", 0),
+        "batt_soc_pct": (srv.get("battery") or {}).get("capacity_pct"),
+        "batt_temp_c": (srv.get("battery") or {}).get("temp_c"),
+        "charge_mode": charge_mode,
+        "mem_avail_mb": mem_avail,
+        "mem_total_mb": mem_total,
+        "disk_used_pct": round(du.used * 100.0 / du.total, 1),
+        "disk_free_gb": round(du.free / (1024 ** 3), 1),
+        "recent_events": alerts.get("events", [])[:8],
+    }
+
+
+def ai_commentary(st):
+    prompt = (
+        "你是 24/7 Linux ARM64 掌上服务器的值守助手。请根据下面这台红魔 8 Pro 的实时运行快照，"
+        "写 1 句简短、专业的中文运维点评（不超过 45 字，不要客套）：\n"
+        + json.dumps({k: st[k] for k in ("uptime_hours", "healthy", "services_ok", "services_total", "uplink", "pc_online", "cpu_temp_c", "batt_soc_pct", "charge_mode", "mem_avail_mb", "disk_used_pct")}, ensure_ascii=False)
+    )
+    try:
+        req = urllib.request.Request(
+            MAGPIE_URL,
+            data=json.dumps({"model": MAGPIE_MODEL, "messages": [{"role": "user", "content": prompt}], "temperature": 0.3, "max_tokens": 90}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=12) as r:
+            return json.loads(r.read().decode())["choices"][0]["message"]["content"].strip()
+    except Exception:
+        return ""
+
+
+def cmd_status(as_json=False):
+    st = collect_status()
+    if as_json:
+        print(json.dumps(st, ensure_ascii=False, indent=2))
+        return
+    pc_str = f"在线 (LAN {st['pc_lan']['ms']}ms / TS {st['pc_ts']['ms']}ms)" if st["pc_online"] else "离线"
+    print(f"红魔 8 Pro 值守快照 ({st['updated_at']})")
+    print(f"- 运行时长: {st['uptime_hours']}h | 健康度: {'正常' if st['healthy'] else '有告警'} ({st['services_ok']}/{st['services_total']} 服务 active)")
+    print(f"- 网络出口: {st['uplink']} ({st['uplink_dev']}) | Fedora 主力机: {pc_str}")
+    print(f"- 硬件状态: CPU {st['cpu_temp_c']}°C | 电池 {st['batt_soc_pct']}% ({st['batt_temp_c']}°C, {st['charge_mode']})")
+    print(f"- 资源水位: 可用内存 {st['mem_avail_mb']}/{st['mem_total_mb']} MiB | 根分区 {st['disk_used_pct']}% (余 {st['disk_free_gb']} GiB)")
+    if st["active_alerts"]:
+        print("- 当前告警: " + "; ".join(a.get("title", "") for a in st["active_alerts"]))
+
+
+def cmd_wake(wait=False):
+    cfg = load_conf()
+    send_wol(cfg["PC_MAC"], cfg["BCAST_IP"])
+    print(f"已向 {cfg['PC_MAC']} ({cfg['BCAST_IP']}:9) 发送 3 组 WoL 魔术包。")
+    online = False
+    if wait:
+        for _ in range(30):
+            u1, _ = tcp_probe(cfg["PC_IP"], 22, 1.0)
+            u2, _ = tcp_probe(cfg["TS_IP"], 22, 1.0)
+            if u1 or u2:
+                online = True
+                break
+            time.sleep(2)
+        print("主力机状态:", "已上线" if online else "等待超时(60s)")
+    md = f"**目标 MAC**：`{cfg['PC_MAC']}`\n**广播地址**：`{cfg['BCAST_IP']}:9`"
+    if wait:
+        md += f"\n**唤醒结果**：{'✅ 主力机已上线' if online else '⏳ 60 秒内尚未响应 SSH'}"
+    send_feishu("⚡ 已触发主力机 WoL 远程唤醒", md, color="green" if (not wait or online) else "orange")
+
+
+def cmd_report():
+    st = collect_status()
+    comment = ai_commentary(st)
+    pc_str = f"🟢 在线 (`LAN {st['pc_lan']['ms']}ms` / `TS {st['pc_ts']['ms']}ms`)" if st["pc_online"] else "⚪ 离线"
+    alert_cnt = len(st["active_alerts"])
+    health_str = "🟢 全部健康" if st["healthy"] else f"🔴 {alert_cnt} 项告警"
+    lines = [
+        f"**整机状态**：{health_str}（`{st['services_ok']}/{st['services_total']}` 单元 `active`，已运行 `{st['uptime_hours']}h`）",
+        f"**主力机 (Fedora)**：{pc_str}",
+        f"**网络出口**：`{st['uplink']}` (`{st['uplink_dev']}`)",
+        f"**硬件与供电**：CPU `{st['cpu_temp_c']}°C` ｜ 电池 `{st['batt_soc_pct']}%` (`{st['batt_temp_c']}°C`, `{st['charge_mode']}`)",
+        f"**内存与磁盘**：可用内存 `{st['mem_avail_mb']} / {st['mem_total_mb']} MiB` ｜ 根分区 `{st['disk_used_pct']}%`（余 `{st['disk_free_gb']} GiB`）",
+    ]
+    if st["active_alerts"]:
+        lines.append("**活动告警**：" + "；".join(a.get("title", "") for a in st["active_alerts"]))
+    if comment:
+        lines.append(f"**AI 值守点评**：{comment}")
+    ok, detail = send_feishu("📊 24/7 值守健康日报", "\n".join(lines), color="green" if st["healthy"] else "orange")
+    print(json.dumps({"ok": ok, "detail": detail, "comment": comment}, ensure_ascii=False))
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "status":
+        cmd_status("--json" in sys.argv)
+    elif cmd == "wake":
+        cmd_wake("--wait" in sys.argv)
+    elif cmd == "report":
+        cmd_report()
+    else:
+        print("Usage: nx-ops {status [--json]|wake [--wait]|report}")
+        sys.exit(2)

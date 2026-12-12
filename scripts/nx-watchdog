@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+"""
+nx-watchdog v2: Active Health Monitor, Auto-Healer & Magpie AI Root-Cause Alerter
+for Nubia RedMagic 8 Pro (NX729J).
+Monitors:
+  1. 12 core always-on daemons + 7 on-demand sockets + 5 scheduled timers
+  2. Auto self-heal restart (with 15m cooldown) + local Magpie AI log root-cause diagnosis
+  3. Fedora workstation online/offline tracking (LAN + Tailscale)
+  4. Network uplink failover (Wi-Fi <-> 5G Cellular)
+  5. Hardware thermals, battery SOC, RAM & rootfs disk watermarks
+  6. Flexus reverse SSH tunnels
+Writes live state to /run/nx729j-alerts.json (RAM only, zero flash wear).
+"""
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+
+ALERTS_FILE = "/run/nx729j-alerts.json"
+SERVERD_FILE = "/run/nx729j-serverd.json"
+NET_FILE = "/run/nx729j-net.json"
+MINIWEB_CONF = "/etc/nx-miniweb.conf"
+FEISHU_PY = "/home/ai/bin/feishu.py"
+MAGPIE_URL = "http://127.0.0.1:3425/v1/chat/completions"
+MAGPIE_MODEL = "auto/deepseek-v4.1-flash"
+KEYWORD = "NX729J"
+
+# (key, display_name, systemd_unit, auto_heal)
+WATCH_UNITS = [
+    ("magpie", "Magpie AI 网关", "magpie.service", False),
+    ("mihomo", "Mihomo 代理", "mihomo.service", True),
+    ("adguardhome", "AdGuardHome DNS", "adguardhome.service", True),
+    ("cloudflared", "Cloudflare 隧道", "cloudflared.service", True),
+    ("tailscaled", "Tailscale 组网", "tailscaled.service", True),
+    ("magpie-tunnel", "Flexus Magpie 隧道", "magpie-tunnel.service", True),
+    ("flexus-tunnel", "Flexus SSH 隧道", "flexus-tunnel.service", True),
+    ("gemini-web2api", "Gemini Web2API", "gemini-web2api.service", True),
+    ("aria2", "Aria2 下载", "aria2.service", True),
+    ("syncthing", "Syncthing 同步", "syncthing.service", True),
+    ("nx-miniweb", "NX MiniWeb/WoL", "nx-miniweb.service", True),
+    ("nx729j-serverd", "旁路供电/温控", "nx729j-serverd.service", True),
+    ("nowlog", "NowLog 日记(按需)", "nowlog-proxy.socket", False),
+    ("statusd", "Statusd 面板(按需)", "statusd-proxy.socket", False),
+    ("dufs", "Dufs 秒传(按需)", "dufs-proxy.socket", False),
+    ("alist", "Alist 网盘(按需)", "alist-proxy.socket", False),
+    ("ttyd", "ttyd 终端(按需)", "ttyd-proxy.socket", False),
+    ("cyber-hive-gallery", "图库画廊(按需)", "cyber-hive-gallery-proxy.socket", False),
+    ("nx-dashboard", "NX 驾驶舱(按需)", "nx-dashboard.socket", False),
+    ("nx-netfailover", "Wi-Fi/5G 切换", "nx-netfailover.timer", False),
+    ("ac-autoclaim", "AC 自动签到", "ac-autoclaim.timer", False),
+    ("digest-timer", "每日晨报", "digest-timer.timer", False),
+    ("nowlog-backup", "NowLog 备份", "nowlog-backup.timer", False),
+    ("nx-daily-report", "每晚值守日报", "nx-daily-report.timer", False),
+]
+
+RUNNING = True
+
+
+def handle_sig(_s, _f):
+    global RUNNING
+    RUNNING = False
+
+
+def load_webhook():
+    for path, pat in (
+        (MINIWEB_CONF, r'^WEBHOOK_URL=(https://\S+)'),
+        (FEISHU_PY, r'WEBHOOK_URL\s*=\s*["\'](https://[^"\']+)["\']'),
+    ):
+        try:
+            txt = open(path, "r", encoding="utf-8").read()
+            m = re.search(pat, txt, re.M)
+            if m:
+                return m.group(1).strip()
+        except Exception:
+            pass
+    return ""
+
+
+def load_pc_targets():
+    lan_ip, ts_ip = "192.168.1.100", "100.64.0.10"
+    try:
+        for line in open(MINIWEB_CONF, "r", encoding="utf-8"):
+            line = line.strip()
+            if line.startswith("PC_IP="):
+                lan_ip = line.split("=", 1)[1].strip()
+            elif line.startswith("TARGET=pc_ts|"):
+                parts = line.split("|")
+                if len(parts) >= 3:
+                    ts_ip = parts[2].strip()
+    except Exception:
+        pass
+    return lan_ip, ts_ip
+
+
+def send_feishu_card(title, text, color="blue"):
+    url = load_webhook()
+    if not url:
+        return False, "webhook not found"
+    card = {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": f"【{KEYWORD}】{title}"},
+            "template": color,
+        },
+        "elements": [
+            {"tag": "div", "text": {"tag": "lark_md", "content": text}},
+            {
+                "tag": "note",
+                "elements": [
+                    {
+                        "tag": "plain_text",
+                        "content": f"红魔 8 Pro (NX729J) 24/7 值守 • {time.strftime('%Y-%m-%d %H:%M:%S')}",
+                    }
+                ],
+            },
+        ],
+    }
+    try:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps({"msg_type": "interactive", "card": card}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return True, f"HTTP {r.status}"
+    except Exception as e:
+        return False, str(e)
+
+
+def ai_diagnose(label, unit, status, logs):
+    if unit == "magpie.service":
+        return ""
+    prompt = (
+        f"你是 Linux ARM64 嵌入式服务器运维专家。服务 {label} ({unit}) 当前状态为 {status}。\n"
+        f"请根据以下最近日志，用不超过 2 句简练中文指出最可能根因和排查建议（不要客套、不要 Markdown 标题）：\n"
+        f"{logs[:1200]}"
+    )
+    payload = {
+        "model": MAGPIE_MODEL,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.2,
+        "max_tokens": 180,
+    }
+    try:
+        req = urllib.request.Request(
+            MAGPIE_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=12) as r:
+            data = json.loads(r.read().decode("utf-8"))
+            txt = data["choices"][0]["message"]["content"].strip()
+            return txt[:300]
+    except Exception:
+        return ""
+
+
+def tcp_probe(host, port, timeout=1.5):
+    try:
+        t0 = time.monotonic()
+        with socket.create_connection((host, port), timeout=timeout):
+            return True, int((time.monotonic() - t0) * 1000)
+    except Exception:
+        return False, -1
+
+
+def run_cmd(cmd, timeout=5):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout.strip()
+    except Exception:
+        return -1, ""
+
+
+def read_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def get_mem_disk():
+    mem_avail_mb = 0
+    mem_total_mb = 0
+    try:
+        for line in open("/proc/meminfo", "r"):
+            if line.startswith("MemAvailable:"):
+                mem_avail_mb = int(line.split()[1]) // 1024
+            elif line.startswith("MemTotal:"):
+                mem_total_mb = int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    try:
+        du = shutil.disk_usage("/")
+        disk_pct = round(du.used * 100.0 / du.total, 1)
+        disk_free_gb = round(du.free / (1024 ** 3), 1)
+    except Exception:
+        disk_pct, disk_free_gb = 0.0, 0.0
+    return mem_avail_mb, mem_total_mb, disk_pct, disk_free_gb
+
+
+def write_state(active_alerts, events, service_states, pc_info, resources):
+    payload = {
+        "timestamp": int(time.time()),
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "healthy": len(active_alerts) == 0,
+        "active_count": len(active_alerts),
+        "active_alerts": list(active_alerts.values()),
+        "services": service_states,
+        "pc_host": pc_info,
+        "resources": resources,
+        "events": events[:40],
+    }
+    try:
+        tmp = ALERTS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, ALERTS_FILE)
+    except Exception:
+        pass
+
+
+def main():
+    if "--test" in sys.argv:
+        ok, msg = send_feishu_card(
+            "🔔 24/7 值守链路测试",
+            "**来源**：红魔 8 Pro (`nx729j-server`)\n"
+            f"**监控范围**：{len(WATCH_UNITS)} 项核心服务/按需 Socket/定时器、主力机双链路在线状态、Wi-Fi/5G 切换、温控与内存/磁盘水位、AI 根因自愈。",
+            color="blue",
+        )
+        print(json.dumps({"ok": ok, "detail": msg}, ensure_ascii=False))
+        sys.exit(0 if ok else 1)
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    once = "--once" in sys.argv
+    state_cache = "/run/nx729j-watchdog-state.json"
+    st_in = read_json(state_cache) if once else {}
+    active_alerts = st_in.get("active_alerts", {})
+    events = st_in.get("events", [])
+    svc_fail_streak = st_in.get("svc_fail_streak", {})
+    heal_cooldown = st_in.get("heal_cooldown", {})
+    last_uplink = st_in.get("last_uplink", None)
+    cpu_hot_streak = int(st_in.get("cpu_hot_streak", 0))
+    batt_hot_streak = int(st_in.get("batt_hot_streak", 0))
+    low_soc_alerted = bool(st_in.get("low_soc_alerted", False))
+    low_mem_streak = int(st_in.get("low_mem_streak", 0))
+    disk_high_alerted = bool(st_in.get("disk_high_alerted", False))
+    tunnel_cooldown = st_in.get("tunnel_cooldown", {})
+    pc_last_online = st_in.get("pc_last_online", None)
+    pc_flip_streak = int(st_in.get("pc_flip_streak", 0))
+
+    valid_svc_keys = {f"svc:{k}" for k, _, _, _ in WATCH_UNITS}
+    for k in list(active_alerts.keys()):
+        if k.startswith("svc:") and k not in valid_svc_keys:
+            del active_alerts[k]
+
+    def record_event(level, title, detail):
+        events.insert(0, {
+            "ts": time.strftime("%m-%d %H:%M:%S"),
+            "level": level,
+            "title": title,
+            "detail": detail,
+        })
+        del events[40:]
+
+    while RUNNING:
+        now = time.time()
+
+        units = [u for _, _, u, _ in WATCH_UNITS]
+        _, out = run_cmd(["systemctl", "is-active"] + units, timeout=5)
+        lines = out.splitlines() if out else []
+        service_states = {}
+
+        for idx, (k, label, unit, can_heal) in enumerate(WATCH_UNITS):
+            st = lines[idx].strip() if idx < len(lines) else "unknown"
+            service_states[k] = st
+            akey = f"svc:{k}"
+            if st != "active":
+                svc_fail_streak[k] = svc_fail_streak.get(k, 0) + 1
+                if svc_fail_streak[k] >= 2 and akey not in active_alerts:
+                    _, err_tail = run_cmd(["journalctl", "-u", unit, "-n", "20", "--no-pager", "-o", "cat"], timeout=4)
+                    snippet = (err_tail or "(无日志)").strip()
+                    heal_note = "未配置自动重启"
+                    healed = False
+                    if can_heal and (now - heal_cooldown.get(k, 0) > 900):
+                        heal_cooldown[k] = now
+                        rc, _ = run_cmd(["systemctl", "restart", unit], timeout=10)
+                        time.sleep(1.0)
+                        _, st2 = run_cmd(["systemctl", "is-active", unit], timeout=3)
+                        if rc == 0 and st2 == "active":
+                            healed = True
+                            service_states[k] = "active"
+                            svc_fail_streak[k] = 0
+                            heal_note = "已自动重启并恢复 `active`"
+                        else:
+                            heal_note = f"已尝试自动重启，当前仍为 `{st2 or 'failed'}`"
+
+                    ai_note = ai_diagnose(label, unit, st, snippet)
+                    detail_lines = [
+                        f"**服务**：{label} (`{unit}`)",
+                        f"**状态**：`{st}` ｜ **自愈**：{heal_note}",
+                    ]
+                    if ai_note:
+                        detail_lines.append(f"**AI 根因诊断**：{ai_note}")
+                    detail_lines.append(f"**最近日志**：\n```\n{snippet[-260:]}\n```")
+
+                    if healed:
+                        record_event("warn", f"服务自愈：{label}", heal_note)
+                        send_feishu_card(f"🛠️ 服务异常已自愈：{label}", "\n".join(detail_lines), color="orange")
+                    else:
+                        active_alerts[akey] = {"id": akey, "level": "error", "title": f"{label} 异常 ({st})", "since": time.strftime("%H:%M:%S")}
+                        record_event("error", f"服务异常：{label}", f"状态变为 {st}")
+                        send_feishu_card(f"🚨 服务异常：{label}", "\n".join(detail_lines), color="red")
+            else:
+                svc_fail_streak[k] = 0
+                if akey in active_alerts:
+                    del active_alerts[akey]
+                    record_event("ok", f"服务恢复：{label}", "已恢复 active")
+                    send_feishu_card(f"✅ 服务恢复：{label}", f"**服务**：{label} (`{unit}`)\n**状态**：已恢复 `active`", color="green")
+
+        lan_ip, ts_ip = load_pc_targets()
+        lan_up, lan_ms = tcp_probe(lan_ip, 22, 1.2)
+        ts_up, ts_ms = tcp_probe(ts_ip, 22, 1.5)
+        pc_online = lan_up or ts_up
+        pc_info = {
+            "online": pc_online,
+            "lan_ip": lan_ip,
+            "lan_up": lan_up,
+            "lan_ms": lan_ms,
+            "ts_ip": ts_ip,
+            "ts_up": ts_up,
+            "ts_ms": ts_ms,
+        }
+        if pc_last_online is None:
+            pc_last_online = pc_online
+        elif pc_online != pc_last_online:
+            pc_flip_streak += 1
+            if pc_flip_streak >= 2:
+                pc_last_online = pc_online
+                pc_flip_streak = 0
+                if pc_online:
+                    via = f"LAN {lan_ms}ms" if lan_up else f"Tailscale {ts_ms}ms"
+                    record_event("ok", "主力机上线", via)
+                    send_feishu_card("🖥️ Fedora 主力机已上线", f"**探测链路**：{via}\n**IP**：`{lan_ip}` / `{ts_ip}`", color="green")
+                else:
+                    record_event("info", "主力机离线", "LAN 与 Tailscale SSH 均不可达")
+                    send_feishu_card("💤 Fedora 主力机已离线", f"**探测**：`{lan_ip}:22` 与 `{ts_ip}:22` 均无响应\n**唤醒**：可在 MiniWeb `:8088` 或执行 `nx-ops wake` 一键 WoL 唤醒。", color="grey")
+        else:
+            pc_flip_streak = 0
+
+        net = read_json(NET_FILE)
+        uplink = net.get("active_uplink")
+        if uplink and uplink != "none":
+            if last_uplink is not None and uplink != last_uplink:
+                if uplink == "cellular":
+                    active_alerts["net:cellular"] = {"id": "net:cellular", "level": "warn", "title": "已切换至 5G 蜂窝兜底", "since": time.strftime("%H:%M:%S")}
+                    record_event("warn", "网络切至 5G 兜底", f"{last_uplink} → cellular ({net.get('active_dev','')})")
+                    send_feishu_card(
+                        "⚠️ 网络已切至 5G 蜂窝兜底",
+                        f"**变更**：`{last_uplink}` → `cellular` (`{net.get('active_dev','')}`)\n**说明**：Wi-Fi 断开，5G SIM 卡已接管出口保持在线。",
+                        color="orange",
+                    )
+                elif last_uplink == "cellular" and uplink == "wifi":
+                    active_alerts.pop("net:cellular", None)
+                    record_event("ok", "网络已切回 Wi-Fi", f"cellular → wifi ({net.get('active_dev','')})")
+                    send_feishu_card(
+                        "✅ 网络已恢复 Wi-Fi",
+                        f"**变更**：`cellular` → `wifi` (`{net.get('active_dev','')}`)\n**状态**：已切回局域网主链路。",
+                        color="green",
+                    )
+            last_uplink = uplink
+
+        srv = read_json(SERVERD_FILE)
+        cpu_t = float(srv.get("cpu_max_temp_c") or 0)
+        bat = srv.get("battery") or {}
+        bat_t = float(bat.get("temp_c") or 0)
+        soc = bat.get("capacity_pct")
+        mem_avail_mb, mem_total_mb, disk_pct, disk_free_gb = get_mem_disk()
+        resources = {
+            "mem_avail_mb": mem_avail_mb,
+            "mem_total_mb": mem_total_mb,
+            "disk_pct": disk_pct,
+            "disk_free_gb": disk_free_gb,
+            "cpu_temp_c": cpu_t,
+            "batt_temp_c": bat_t,
+            "batt_soc_pct": soc,
+        }
+
+        if cpu_t >= 75.0:
+            cpu_hot_streak += 1
+            if cpu_hot_streak >= 3 and "hw:cpu_temp" not in active_alerts:
+                active_alerts["hw:cpu_temp"] = {"id": "hw:cpu_temp", "level": "error", "title": f"CPU 高温 {cpu_t:.1f}°C", "since": time.strftime("%H:%M:%S")}
+                record_event("error", "CPU 持续高温", f"当前 {cpu_t:.1f}°C")
+                send_feishu_card("🔥 CPU 高温告警", f"**当前 CPU 最高温**：`{cpu_t:.1f}°C`（阈值 75°C）", color="red")
+        else:
+            cpu_hot_streak = 0
+            if "hw:cpu_temp" in active_alerts and cpu_t < 65.0:
+                del active_alerts["hw:cpu_temp"]
+                record_event("ok", "CPU 温度回落", f"当前 {cpu_t:.1f}°C")
+                send_feishu_card("✅ CPU 温度恢复正常", f"**当前 CPU 最高温**：`{cpu_t:.1f}°C`", color="green")
+
+        if bat_t >= 42.0:
+            batt_hot_streak += 1
+            if batt_hot_streak >= 3 and "hw:bat_temp" not in active_alerts:
+                active_alerts["hw:bat_temp"] = {"id": "hw:bat_temp", "level": "error", "title": f"电池高温 {bat_t:.1f}°C", "since": time.strftime("%H:%M:%S")}
+                record_event("error", "电池持续高温", f"当前 {bat_t:.1f}°C")
+                send_feishu_card("🔥 电池高温告警", f"**当前电池温度**：`{bat_t:.1f}°C`（阈值 42°C）｜**电量**：`{soc}%`", color="red")
+        else:
+            batt_hot_streak = 0
+            if "hw:bat_temp" in active_alerts and bat_t < 38.0:
+                del active_alerts["hw:bat_temp"]
+                record_event("ok", "电池温度回落", f"当前 {bat_t:.1f}°C")
+
+        if isinstance(soc, (int, float)):
+            if soc <= 25 and not low_soc_alerted:
+                low_soc_alerted = True
+                active_alerts["hw:low_soc"] = {"id": "hw:low_soc", "level": "warn", "title": f"电池低电量 {soc}%", "since": time.strftime("%H:%M:%S")}
+                record_event("warn", "电池电量偏低", f"当前 {soc}%")
+                send_feishu_card("🪫 电池电量偏低告警", f"**当前电量**：`{soc}%`（可能 USB 供电中断）", color="orange")
+            elif soc >= 35 and low_soc_alerted:
+                low_soc_alerted = False
+                active_alerts.pop("hw:low_soc", None)
+                record_event("ok", "电池电量恢复", f"当前 {soc}%")
+
+        if 0 < mem_avail_mb < 400:
+            low_mem_streak += 1
+            if low_mem_streak >= 3 and "hw:low_mem" not in active_alerts:
+                active_alerts["hw:low_mem"] = {"id": "hw:low_mem", "level": "warn", "title": f"可用内存过低 {mem_avail_mb} MiB", "since": time.strftime("%H:%M:%S")}
+                record_event("warn", "可用内存偏低", f"{mem_avail_mb} / {mem_total_mb} MiB")
+                send_feishu_card("⚠️ 可用内存偏低", f"**可用内存**：`{mem_avail_mb} MiB` / `{mem_total_mb} MiB`（阈值 400 MiB）", color="orange")
+        else:
+            low_mem_streak = 0
+            if "hw:low_mem" in active_alerts and mem_avail_mb >= 600:
+                del active_alerts["hw:low_mem"]
+
+        if disk_pct >= 88.0 and not disk_high_alerted:
+            disk_high_alerted = True
+            active_alerts["hw:disk"] = {"id": "hw:disk", "level": "warn", "title": f"根分区占用 {disk_pct}%", "since": time.strftime("%H:%M:%S")}
+            record_event("warn", "磁盘空间紧张", f"已用 {disk_pct}%，剩余 {disk_free_gb} GiB")
+            send_feishu_card("⚠️ 根分区空间紧张", f"**根分区 `/`**：已用 `{disk_pct}%`，剩余 `{disk_free_gb} GiB`", color="orange")
+        elif disk_pct < 82.0 and disk_high_alerted:
+            disk_high_alerted = False
+            active_alerts.pop("hw:disk", None)
+
+        for tun in ("magpie-tunnel", "flexus-tunnel"):
+            _, tlog = run_cmd(["journalctl", "-u", f"{tun}.service", "--since", "90 seconds ago", "--no-pager", "-o", "cat"], timeout=4)
+            if "remote port forwarding failed" in tlog:
+                if now - tunnel_cooldown.get(tun, 0) > 1800:
+                    tunnel_cooldown[tun] = now
+                    active_alerts[f"tun:{tun}"] = {"id": f"tun:{tun}", "level": "warn", "title": f"{tun} 端口转发失败", "since": time.strftime("%H:%M:%S")}
+                    record_event("warn", f"隧道转发受阻：{tun}", "Flexus 远端端口可能被旧连接占用")
+                    send_feishu_card(
+                        f"⚠️ 反向隧道异常：{tun}",
+                        f"**隧道**：`{tun}.service`\n**现象**：最近 90 秒内检测到 `remote port forwarding failed`，Flexus 远端端口可能被旧 sshd 占用。",
+                        color="orange",
+                    )
+            else:
+                active_alerts.pop(f"tun:{tun}", None)
+
+        write_state(active_alerts, events, service_states, pc_info, resources)
+        if once:
+            try:
+                tmp_s = state_cache + ".tmp"
+                with open(tmp_s, "w", encoding="utf-8") as f:
+                    json.dump({
+                        "active_alerts": active_alerts,
+                        "events": events,
+                        "svc_fail_streak": svc_fail_streak,
+                        "heal_cooldown": heal_cooldown,
+                        "last_uplink": last_uplink,
+                        "cpu_hot_streak": cpu_hot_streak,
+                        "batt_hot_streak": batt_hot_streak,
+                        "low_soc_alerted": low_soc_alerted,
+                        "low_mem_streak": low_mem_streak,
+                        "disk_high_alerted": disk_high_alerted,
+                        "tunnel_cooldown": tunnel_cooldown,
+                        "pc_last_online": pc_last_online,
+                        "pc_flip_streak": pc_flip_streak,
+                    }, f, ensure_ascii=False)
+                os.replace(tmp_s, state_cache)
+            except Exception:
+                pass
+            break
+        for _ in range(20):
+            if not RUNNING:
+                break
+            time.sleep(1)
+
+
+if __name__ == "__main__":
+    main()
