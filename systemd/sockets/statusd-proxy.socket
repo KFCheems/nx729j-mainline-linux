@@ -1,0 +1,9 @@
+[Unit]
+Description=Statusd On-Demand Socket (127.0.0.1:3001)
+
+[Socket]
+ListenStream=127.0.0.1:3001
+ReusePort=true
+
+[Install]
+WantedBy=sockets.target

@@ -9,3 +9,6 @@ pin_irq "ufshcd"        "2"   # CPU1
 pin_irq "ipa$"          "4"   # CPU2
 pin_irq "goodix-berlin" "8"   # CPU3
 pin_irq "mhi"           "30"  # CPU4-5
+
+# MGLRU thrashing protection (1000ms)
+[ -w /sys/kernel/mm/lru_gen/min_ttl_ms ] && echo 1000 > /sys/kernel/mm/lru_gen/min_ttl_ms

@@ -1,0 +1,9 @@
+[Unit]
+Description=NowLog On-Demand Socket (:3210)
+
+[Socket]
+ListenStream=0.0.0.0:3210
+ReusePort=true
+
+[Install]
+WantedBy=sockets.target

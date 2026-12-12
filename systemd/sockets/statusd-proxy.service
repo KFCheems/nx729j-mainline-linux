@@ -1,0 +1,8 @@
+[Unit]
+Description=Statusd On-Demand Socket Proxy
+Requires=statusd.service statusd-proxy.socket
+After=statusd.service statusd-proxy.socket
+
+[Service]
+ExecStartPre=/bin/bash -c "for i in $(seq 1 40); do (echo > /dev/tcp/127.0.0.1/13001) 2>/dev/null && exit 0; sleep 0.1; done; exit 1"
+ExecStart=/lib/systemd/systemd-socket-proxyd --exit-idle-time=300s 127.0.0.1:13001
